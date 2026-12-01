@@ -115,6 +115,101 @@ local function get_monitors()
 end
 
 -- ------------------------------------------------------------
+-- 悬浮状态指示器（仅 Windows）：
+-- 放大期间在指定显示器上显示一个置顶小窗，提示当前缩放倍数。
+--
+-- 设计要点：
+--   * 窗口过程直接用系统的 DefWindowProcW，不注册任何 Lua 回调 ——
+--     脚本被移除后绝不会出现“回调已释放但窗口还在收消息”的崩溃
+--   * 创建 / 绘制 / 销毁全部放在 on_tick 里执行，保证与创建时同一线程
+--   * SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 让窗口不出现在
+--     OBS 显示器捕获和系统截屏里，只给用户自己看（需 Windows 10 2004+）
+--   * 点击穿透（WS_EX_TRANSPARENT）、不抢焦点（WS_EX_NOACTIVATE）、
+--     不占任务栏（WS_EX_TOOLWINDOW）
+-- ------------------------------------------------------------
+local ind_cdef_ok = false
+local gdi32       = nil
+
+if ffi_ok and user32 ~= nil and k32 ~= nil then
+	-- WPARAM / LPARAM 是“指针大小”的整数：x64 上 8 字节、x86 上 4 字节
+	local up_t = ffi.abi("64bit") and "unsigned long long" or "unsigned long"
+	local wp_t = ffi.abi("64bit") and "long long" or "long"
+
+	local ok = pcall(function()
+		ffi.cdef("typedef " .. up_t .. " OBS_ZOOM_I_UP;\n"
+			.. "typedef " .. wp_t .. " OBS_ZOOM_I_LP;\n" .. [[
+			typedef struct { long left, top, right, bottom; } OBS_ZOOM_I_RECT;
+			typedef struct {
+				void *hwnd;
+				unsigned int message;
+				OBS_ZOOM_I_UP wParam;
+				OBS_ZOOM_I_LP lParam;
+				unsigned int time;
+				struct { long x; long y; } pt;
+			} OBS_ZOOM_I_MSG;
+			typedef OBS_ZOOM_I_LP (*OBS_ZOOM_I_WNDPROC)(void *, unsigned int, OBS_ZOOM_I_UP, OBS_ZOOM_I_LP);
+			typedef struct {
+				unsigned int cbSize;
+				unsigned int style;
+				OBS_ZOOM_I_WNDPROC lpfnWndProc;
+				int cbClsExtra;
+				int cbWndExtra;
+				void *hInstance;
+				void *hIcon;
+				void *hCursor;
+				void *hbrBackground;
+				const wchar_t *lpszMenuName;
+				const wchar_t *lpszClassName;
+				void *hIconSm;
+			} OBS_ZOOM_I_WNDCLASSEX;
+
+			unsigned short RegisterClassExW(const OBS_ZOOM_I_WNDCLASSEX *wc);
+			void *CreateWindowExW(unsigned long ex_style, const wchar_t *cls, const wchar_t *name,
+				unsigned long style, int x, int y, int w, int h,
+				void *parent, void *menu, void *inst, void *param);
+			OBS_ZOOM_I_LP DefWindowProcW(void *hwnd, unsigned int msg, OBS_ZOOM_I_UP wp, OBS_ZOOM_I_LP lp);
+			int DestroyWindow(void *hwnd);
+			int ShowWindow(void *hwnd, int cmd);
+			void *GetDC(void *hwnd);
+			int ReleaseDC(void *hwnd, void *dc);
+			int FillRect(void *dc, const OBS_ZOOM_I_RECT *rc, void *brush);
+			int DrawTextW(void *dc, const wchar_t *text, int count, OBS_ZOOM_I_RECT *rc, unsigned int fmt);
+			int PeekMessageW(OBS_ZOOM_I_MSG *msg, void *hwnd, unsigned int min, unsigned int max, unsigned int flags);
+			int DispatchMessageW(const OBS_ZOOM_I_MSG *msg);
+			int SetWindowRgn(void *hwnd, void *rgn, int redraw);
+			int SetWindowDisplayAffinity(void *hwnd, unsigned int mode);
+			OBS_ZOOM_I_LP SendMessageTimeoutW(void *hwnd, unsigned int msg, OBS_ZOOM_I_UP wp,
+				OBS_ZOOM_I_LP lp, unsigned int flags, unsigned int timeout, void *result);
+			int PostMessageW(void *hwnd, unsigned int msg, OBS_ZOOM_I_UP wp, OBS_ZOOM_I_LP lp);
+			void *LoadCursorW(void *inst, const wchar_t *name);
+
+			void *CreateFontW(int h, int w, int esc, int ori, int weight,
+				unsigned int italic, unsigned int underline, unsigned int strike,
+				unsigned int charset, unsigned int outp, unsigned int clipp,
+				unsigned int quality, unsigned int pitch, const wchar_t *face);
+			void *SelectObject(void *dc, void *obj);
+			int DeleteObject(void *obj);
+			void *CreateSolidBrush(unsigned long color);
+			int SetBkMode(void *dc, int mode);
+			unsigned long SetTextColor(void *dc, unsigned long color);
+			void *CreateRoundRectRgn(int l, int t, int r, int b, int ew, int eh);
+
+			void *GetModuleHandleW(const wchar_t *name);
+			unsigned long GetCurrentThreadId(void);
+			unsigned long GetLastError(void);
+		]])
+	end)
+
+	if ok then
+		local ok2, lib = pcall(ffi.load, "gdi32.dll")
+		if ok2 then
+			gdi32 = lib
+			ind_cdef_ok = true
+		end
+	end
+end
+
+-- ------------------------------------------------------------
 -- 用户设置（由脚本属性面板写入）
 -- ------------------------------------------------------------
 source_name       = ""      -- 空字符串 = 自动选择当前场景里的显示器捕获
@@ -130,6 +225,13 @@ monitor_index     = 0       -- 指定显示器时的下标（从 0 开始）
 origin_x          = 0
 origin_y          = 0
 scale_filter_mode = 0       -- 0 保持原样 1 Lanczos 2 区域
+-- 悬浮状态指示器（属性面板里的“状态指示器”可勾选分组）
+indicator_enabled  = false   -- 是否启用
+indicator_monitor  = 0       -- 显示在哪块显示器（下标，0 起）
+indicator_position = 8       -- 九宫格位置 0~8，默认右下角
+indicator_offx     = 0       -- 水平偏移（像素，正数向右）
+indicator_offy     = 0       -- 垂直偏移（像素，正数向下）
+indicator_font     = 24      -- 字号
 
 -- ------------------------------------------------------------
 -- 运行状态
@@ -165,6 +267,24 @@ local TICK_MS = 16
 local tmp_crop  = obs.obs_sceneitem_crop()
 local tmp_scale = obs.vec2()
 
+-- 悬浮状态指示器运行状态
+local ind_hwnd      = nil     -- 窗口句柄（nil = 未显示）
+local ind_wanted    = false   -- 是否应该显示
+local ind_failed    = false   -- 本次放大中创建是否失败（失败后不再重试）
+local ind_broken    = false   -- 绘制 / 消息处理出错（出错后停止刷新）
+local ind_thread    = nil     -- 创建窗口的线程（销毁时校验）
+local ind_text      = ""      -- 当前绘制的文字
+local ind_redraw_at = 0       -- 上次重绘时间（定期重绘，防止被遮挡后残留）
+local ind_font      = nil
+local ind_brush_bg  = nil
+local ind_brush_bar = nil
+local ind_brush_line = nil
+local ind_rc_bg, ind_rc_bar, ind_rc_txt, ind_rc_line = nil, nil, nil, nil
+local ind_ww, ind_hh = 0, 0
+local ind_class_ready = false
+local ind_class_name  = nil   -- 常驻引用，防止 GC 后指针失效
+local ind_face_name   = nil
+
 local on_tick  -- 前置声明，后面再赋值
 
 -- ------------------------------------------------------------
@@ -182,6 +302,50 @@ local function clamp(lo, hi, v)
 	if v < lo then return lo end
 	if v > hi then return hi end
 	return v
+end
+
+-- UTF-8 → UTF-16LE（Windows 宽字符接口用）
+-- 返回以 0 结尾的 wchar_t 数组，可直接传给 DrawTextW / CreateWindowExW
+local function utf16(s)
+	local units = {}
+	local i, n = 1, #s
+	while i <= n do
+		local c = s:byte(i)
+		local cp, len
+		if c < 0x80 then
+			cp, len = c, 1
+		elseif c < 0xC0 then
+			cp, len = 0xFFFD, 1            -- 非法的延续字节
+		elseif c < 0xE0 then
+			cp, len = bit.band(c, 0x1F), 2
+		elseif c < 0xF0 then
+			cp, len = bit.band(c, 0x0F), 3
+		else
+			cp, len = bit.band(c, 0x07), 4
+		end
+		if i + len - 1 > n then
+			cp, len = 0xFFFD, 1            -- 序列被截断
+		else
+			for k = 2, len do
+				local cc = s:byte(i + k - 1)
+				if cc == nil or cc < 0x80 or cc > 0xBF then
+					cp, len = 0xFFFD, 1    -- 续字节非法，丢弃
+					break
+				end
+				cp = bit.lshift(cp, 6) + bit.band(cc, 0x3F)
+			end
+		end
+		i = i + len
+		if cp >= 0x10000 then
+			cp = cp - 0x10000
+			units[#units + 1] = 0xD800 + bit.rshift(cp, 10)   -- 代理对
+			units[#units + 1] = 0xDC00 + bit.band(cp, 0x3FF)
+		else
+			units[#units + 1] = cp
+		end
+	end
+	units[#units + 1] = 0
+	return ffi.new("wchar_t[?]", #units, units)
 end
 
 -- 缓动函数：p 为 0~1 的进度
@@ -466,7 +630,11 @@ local function finish_zoom()
 	orig_crop   = nil
 	orig_filter = nil
 	state       = STATE_NONE
-	stop_timer()
+	ind_wanted  = false
+	-- 指示器窗口若还在，交给 on_tick 下一拍销毁后再停表
+	if ind_hwnd == nil then
+		stop_timer()
+	end
 end
 
 -- 把当前状态写到场景项上
@@ -506,7 +674,281 @@ local function apply()
 	return true
 end
 
+-- ------------------------------------------------------------
+-- 悬浮状态指示器：实现
+-- （创建 / 绘制 / 销毁只在 on_tick 里调用，保证与窗口同一线程）
+-- ------------------------------------------------------------
+local function build_indicator_text()
+	if state == STATE_OUT then
+		return string.format("还原 ×%.1f", zc)
+	end
+	return string.format("放大 ×%.1f", zc)
+end
+
+local function release_indicator_gdi()
+	if ind_font ~= nil then
+		gdi32.DeleteObject(ind_font)
+		ind_font = nil
+	end
+	if ind_brush_bg ~= nil then
+		gdi32.DeleteObject(ind_brush_bg)
+		ind_brush_bg = nil
+	end
+	if ind_brush_bar ~= nil then
+		gdi32.DeleteObject(ind_brush_bar)
+		ind_brush_bar = nil
+	end
+	if ind_brush_line ~= nil then
+		gdi32.DeleteObject(ind_brush_line)
+		ind_brush_line = nil
+	end
+end
+
+-- 重绘窗口内容 + 泵掉本窗口队列里的消息（只取自己的 hwnd，不碰 OBS 主线程事件）
+local function service_indicator(need_draw)
+	if not need_draw then
+		-- 即使不重绘也要泵消息，保证窗口是“好公民”
+		local msg = ffi.new("OBS_ZOOM_I_MSG")
+		local n = 0
+		while n < 16 and user32.PeekMessageW(msg, ind_hwnd, 0, 0, 1) ~= 0 do
+			user32.DispatchMessageW(msg)
+			n = n + 1
+		end
+		return
+	end
+
+	if ind_rc_bg == nil then
+		ind_rc_bg  = ffi.new("OBS_ZOOM_I_RECT")
+		ind_rc_bar = ffi.new("OBS_ZOOM_I_RECT")
+		ind_rc_txt = ffi.new("OBS_ZOOM_I_RECT")
+		ind_rc_line = ffi.new("OBS_ZOOM_I_RECT")
+	end
+	ind_rc_bg.left, ind_rc_bg.top, ind_rc_bg.right, ind_rc_bg.bottom = 0, 0, ind_ww, ind_hh
+	ind_rc_bar.left, ind_rc_bar.top, ind_rc_bar.right, ind_rc_bar.bottom = 0, 0, 5, ind_hh
+	ind_rc_txt.left, ind_rc_txt.top, ind_rc_txt.right, ind_rc_txt.bottom = 0, 0, ind_ww, ind_hh
+
+	local hdc = user32.GetDC(ind_hwnd)
+	if hdc == nil then
+		return
+	end
+
+	user32.FillRect(hdc, ind_rc_bg, ind_brush_bg)               -- 深灰底
+	-- 1px 自绘描边（上 / 下 / 右；左边由琥珀色条充当）。
+	-- 画在窗口内 = 属于窗口内容，同样被排除出捕获，不会像系统阴影那样漏录
+	ind_rc_line.left, ind_rc_line.top, ind_rc_line.right, ind_rc_line.bottom = 0, 0, ind_ww, 1
+	user32.FillRect(hdc, ind_rc_line, ind_brush_line)
+	ind_rc_line.left, ind_rc_line.top, ind_rc_line.right, ind_rc_line.bottom = 0, ind_hh - 1, ind_ww, ind_hh
+	user32.FillRect(hdc, ind_rc_line, ind_brush_line)
+	ind_rc_line.left, ind_rc_line.top, ind_rc_line.right, ind_rc_line.bottom = ind_ww - 1, 0, ind_ww, ind_hh
+	user32.FillRect(hdc, ind_rc_line, ind_brush_line)
+	user32.FillRect(hdc, ind_rc_bar, ind_brush_bar)             -- 左侧琥珀色条
+	if ind_font ~= nil then
+		local old = gdi32.SelectObject(hdc, ind_font)
+		gdi32.SetBkMode(hdc, 1)                                 -- TRANSPARENT：文字不带底色
+		gdi32.SetTextColor(hdc, 0x00FFFFFF)                     -- 白色（COLORREF = 0x00BBGGRR）
+		local wtxt = utf16(ind_text)
+		-- DT_CENTER | DT_VCENTER | DT_SINGLELINE
+		-- 注意：DT_SINGLELINE = 0x0020（0x2000 是 DT_EDITCONTROL！），
+		-- DT_VCENTER 只在 DT_SINGLELINE 下才生效，写错会导致文字顶对齐
+		user32.DrawTextW(hdc, wtxt, -1, ind_rc_txt, 0x0001 + 0x0004 + 0x0020)
+		if old ~= nil then
+			gdi32.SelectObject(hdc, old)
+		end
+	end
+	user32.ReleaseDC(ind_hwnd, hdc)
+	ind_redraw_at = now_ms() or 0
+end
+
+local function create_indicator()
+	if not ind_cdef_ok then
+		error("系统 FFI 不可用")
+	end
+
+	release_indicator_gdi()
+
+	local mons = get_monitors()
+	local m = mons[indicator_monitor + 1] or mons[1]
+	if m == nil then
+		error("没有检测到任何显示器")
+	end
+
+	-- 窗口类（只注册一次）
+	if not ind_class_ready then
+		ind_class_name = utf16("ZoomToMouseIndicatorWnd")
+		local wc = ffi.new("OBS_ZOOM_I_WNDCLASSEX")
+		wc.cbSize        = ffi.sizeof("OBS_ZOOM_I_WNDCLASSEX")
+		-- 不设 CS_DROPSHADOW：系统阴影画在窗口表面之外，不受
+		-- WDA_EXCLUDEFROMCAPTURE 保护，会漏进录制画面（窗口被排除、阴影却录得到）。
+		-- 边缘定义改用窗口内自绘的 1px 描边（属于窗口内容，同样不会被录到）。
+		wc.style         = 0
+		wc.hInstance     = k32.GetModuleHandleW(nil)
+		wc.hCursor       = user32.LoadCursorW(nil, ffi.cast("const wchar_t *", 32512))  -- IDC_ARROW
+		wc.lpszClassName = ind_class_name
+		-- 窗口过程用系统的 DefWindowProcW：不注册 Lua 回调，卸载绝无崩溃风险
+		local okw, wnd = pcall(ffi.cast, "OBS_ZOOM_I_WNDPROC", user32.DefWindowProcW)
+		if okw then
+			wc.lpfnWndProc = wnd
+		else
+			wc.lpfnWndProc = user32.DefWindowProcW
+		end
+		local atom = user32.RegisterClassExW(wc)
+		if atom == 0 and k32.GetLastError() ~= 1410 then          -- 1410 = 类已存在
+			error("RegisterClassExW 失败，错误码 " .. k32.GetLastError())
+		end
+		ind_class_ready = true
+	end
+
+	-- 窗口尺寸与位置（九宫格 + 偏移）
+	local ww = math.max(120, indicator_font * 7)
+	local hh = indicator_font + 26
+	local pos = clamp(0, 8, indicator_position)
+	local col = pos % 3
+	local row = math.floor(pos / 3)
+
+	local x = m.left
+	if col == 1 then x = m.left + math.floor((m.width - ww) / 2)
+	elseif col == 2 then x = m.left + m.width - ww end
+	local y = m.top
+	if row == 1 then y = m.top + math.floor((m.height - hh) / 2)
+	elseif row == 2 then y = m.top + m.height - hh end
+	x = x + indicator_offx
+	y = y + indicator_offy
+
+	local EX = 0x00000008     -- WS_EX_TOPMOST     置顶
+		+ 0x00000080          -- WS_EX_TOOLWINDOW  不进任务栏 / Alt+Tab
+		+ 0x00000020          -- WS_EX_TRANSPARENT 点击穿透
+		+ 0x08000000          -- WS_EX_NOACTIVATE  不抢焦点
+	local WS_POPUP = 0x80000000
+
+	local hwnd = user32.CreateWindowExW(EX, ind_class_name, nil, WS_POPUP,
+		x, y, ww, hh, nil, nil, k32.GetModuleHandleW(nil), nil)
+	if hwnd == nil then
+		error("CreateWindowExW 失败，错误码 " .. k32.GetLastError())
+	end
+	ind_hwnd       = hwnd
+	ind_thread     = k32.GetCurrentThreadId()
+	ind_ww, ind_hh = ww, hh
+	ind_broken     = false
+
+	-- 圆角（窗口区域归窗口所有，成功后不要再 DeleteObject）
+	local rgn = gdi32.CreateRoundRectRgn(0, 0, ww + 1, hh + 1, 16, 16)
+	if rgn ~= nil then
+		if user32.SetWindowRgn(hwnd, rgn, 1) == 0 then
+			gdi32.DeleteObject(rgn)
+		end
+	end
+
+	-- 不进录制画面：WDA_EXCLUDEFROMCAPTURE（Windows 10 2004+）
+	if user32.SetWindowDisplayAffinity(hwnd, 0x11) == 0 then
+		warn("系统不支持把指示器排除出捕获画面，它会出现在录制里")
+	end
+
+	-- GDI 资源
+	if ind_face_name == nil then
+		ind_face_name = utf16("Microsoft YaHei UI")
+	end
+	ind_font       = gdi32.CreateFontW(-indicator_font, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, ind_face_name)
+	ind_brush_bg   = gdi32.CreateSolidBrush(0x001E1E1E)           -- #1E1E1E 深灰
+	ind_brush_bar  = gdi32.CreateSolidBrush(0x0020B0FF)           -- #FFB020 琥珀（BGR）
+	ind_brush_line = gdi32.CreateSolidBrush(0x00505050)           -- #505050 描边
+
+	-- 隐藏窗口没有有效绘制表面（实测像素全为无效），所以显示前后各画一次：
+	-- 显示前画（若生效则零闪烁），显示后再画一次（保证一定生效）
+	ind_text = build_indicator_text()
+	service_indicator(true)
+	user32.ShowWindow(hwnd, 5)                                    -- SW_SHOW
+	service_indicator(true)
+end
+
+local function destroy_indicator()
+	if ind_hwnd == nil then
+		return
+	end
+	user32.DestroyWindow(ind_hwnd)     -- 在 on_tick 里调用，必然与创建同线程
+	ind_hwnd   = nil
+	ind_thread = nil
+	release_indicator_gdi()
+end
+
+-- 脚本卸载时兜底销毁（可能与创建不在同一线程）
+local function destroy_indicator_force()
+	if ind_hwnd == nil or not ind_cdef_ok then
+		ind_hwnd = nil
+		return
+	end
+	local hwnd      = ind_hwnd
+	local owner     = ind_thread
+	ind_hwnd   = nil
+	ind_thread = nil
+	release_indicator_gdi()
+
+	if owner ~= nil and k32.GetCurrentThreadId() == owner then
+		user32.DestroyWindow(hwnd)       -- 同线程：直接销毁
+	else
+		-- 跨线程：有界等待对方消息循环处理 WM_CLOSE（200ms 上限，不会卡死）。
+		-- WM_CLOSE 由系统窗口过程处理，不涉及任何 Lua 回调，之后销毁也安全。
+		local res = ffi.new("size_t[1]")
+		if user32.SendMessageTimeoutW(hwnd, 0x0010, 0, 0, 0x0002, 200, res) == 0 then
+			user32.PostMessageW(hwnd, 0x0010, 0, 0)   -- 异步兜底，对方以后泵到就销毁
+		end
+	end
+end
+
+-- 每拍同步一次：按需创建 / 销毁 / 重绘 / 泵消息
+local function sync_indicator()
+	if not ind_cdef_ok then
+		return
+	end
+
+	if ind_wanted and ind_hwnd == nil and not ind_failed then
+		local ok, err = pcall(create_indicator)
+		if not ok then
+			warn("创建状态指示器失败：" .. tostring(err))
+			if ind_hwnd ~= nil then
+				pcall(function() user32.DestroyWindow(ind_hwnd) end)
+				ind_hwnd = nil
+			end
+			release_indicator_gdi()
+			ind_failed = true
+		end
+	elseif not ind_wanted and ind_hwnd ~= nil then
+		destroy_indicator()
+	end
+
+	if ind_hwnd == nil or ind_broken then
+		return
+	end
+
+	-- 文字随缩放变化；变化时立即重绘，否则每 500ms 兜底重绘一次
+	local txt = build_indicator_text()
+	local need = (txt ~= ind_text)
+	local t = now_ms()
+	if not need and t ~= nil and t - ind_redraw_at >= 500 then
+		need = true
+	end
+	if need then
+		ind_text = txt
+	end
+
+	local ok, err = pcall(service_indicator, need)
+	if not ok then
+		ind_broken = true
+		warn("状态指示器刷新出错，已停止刷新：" .. tostring(err))
+	end
+end
+
 on_tick = function()
+	-- 0) 悬浮指示器：创建 / 重绘 / 销毁只在这里做，保证与窗口同一线程
+	sync_indicator()
+
+	if state == STATE_NONE then
+		-- 放大已结束，只剩指示器窗口待销毁；销毁完就停表
+		if ind_hwnd == nil then
+			stop_timer()
+		end
+		return
+	end
+
 	local t = now_ms()
 	local dt = TICK_MS
 	if t ~= nil then
@@ -698,6 +1140,10 @@ local function request_zoom_in()
 		end
 	end
 
+	-- 悬浮状态指示器：本次放大期间显示
+	ind_failed = false
+	ind_wanted = indicator_enabled
+
 	zc        = 1
 	anim_from = 1
 	anim_to   = math.max(1, zoom_level)
@@ -811,6 +1257,7 @@ function script_description()
 		"3. 支持长按（按住放大、松开还原）和点按（按一次切换）两种方式",
 		"4. 缓动时长控制放大/还原的过渡动画，跟随平滑控制移动时的防抖程度",
 		"5. 多显示器下如果鼠标位置对不上：勾选“高级设置”，把“鼠标原点识别方式”改成“指定显示器”",
+		"6. 可选：勾选“状态指示器”，放大时会在指定显示器的指定位置显示一个悬浮小窗，提示当前倍数",
 		"",
 		"注意：需要系统为 LuaJIT（OBS 自带），并且要用“显示器捕获”源才能自动定位鼠标。",
 		"",
@@ -819,6 +1266,23 @@ function script_description()
 		'GitHub：<a href="https://github.com/Abyss-PlayerEG">https://github.com/Abyss-PlayerEG</a>',
 	}
 	return table.concat(lines, "<br>")
+end
+
+-- 生成“显示器下拉列表”（鼠标原点识别与状态指示器共用）
+local function add_monitor_list(props, key, label)
+	local ml = obs.obs_properties_add_list(props, key, label,
+		obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT)
+	local mons = get_monitors()
+	if #mons == 0 then
+		obs.obs_property_list_add_int(ml, "（未检测到显示器）", 0)
+	else
+		for i, m in ipairs(mons) do
+			obs.obs_property_list_add_int(ml, string.format("显示器%d：%s %dx%d @ (%d,%d)%s",
+				i, tostring(m.device), m.width, m.height, m.left, m.top,
+				m.primary and "  主显示器" or ""), i - 1)
+		end
+	end
+	return ml
 end
 
 function script_properties()
@@ -875,19 +1339,7 @@ function script_properties()
 	obs.obs_property_list_add_int(om, "手动输入 X / Y", 2)
 	obs.obs_property_set_modified_callback(om, on_option_changed)
 
-	local ml = obs.obs_properties_add_list(props, "monitor_index", "选择显示器（“指定显示器”时生效）",
-		obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT)
-	local mons = get_monitors()
-	if #mons == 0 then
-		obs.obs_property_list_add_int(ml, "（未检测到显示器）", 0)
-	else
-		for i, m in ipairs(mons) do
-			local label = string.format("显示器%d：%s %dx%d @ (%d,%d)%s",
-				i, tostring(m.device), m.width, m.height, m.left, m.top,
-				m.primary and "  主显示器" or "")
-			obs.obs_property_list_add_int(ml, label, i - 1)
-		end
-	end
+	add_monitor_list(props, "monitor_index", "选择显示器（“指定显示器”时生效）")
 
 	obs.obs_properties_add_int(props, "origin_x", "原点 X（“手动输入”时生效）", -20000, 20000, 1)
 	obs.obs_properties_add_int(props, "origin_y", "原点 Y（“手动输入”时生效）", -20000, 20000, 1)
@@ -897,6 +1349,26 @@ function script_properties()
 	obs.obs_property_list_add_int(sf, "保持原样", 0)
 	obs.obs_property_list_add_int(sf, "Lanczos（更清晰）", 1)
 	obs.obs_property_list_add_int(sf, "区域（更快）", 2)
+
+	-- 悬浮状态指示器（可勾选分组：勾上才显示子项）
+	local ind_grp = obs.obs_properties_create()
+	add_monitor_list(ind_grp, "indicator_monitor", "显示在哪个显示器")
+
+	local ip = obs.obs_properties_add_list(ind_grp, "indicator_position", "显示位置",
+		obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT)
+	local pos_names = { "左上角", "顶部居中", "右上角", "左侧居中", "正中央",
+		"右侧居中", "左下角", "底部居中", "右下角" }
+	for i, name in ipairs(pos_names) do
+		obs.obs_property_list_add_int(ip, name, i - 1)
+	end
+
+	obs.obs_properties_add_int(ind_grp, "indicator_offx", "水平偏移（像素，正数向右）", -5000, 5000, 10)
+	obs.obs_properties_add_int(ind_grp, "indicator_offy", "垂直偏移（像素，正数向下）", -5000, 5000, 10)
+	obs.obs_properties_add_int_slider(ind_grp, "indicator_font", "字号", 12, 48, 1)
+
+	obs.obs_properties_add_group(props, "indicator",
+		"状态指示器（放大时在指定显示器上显示当前倍数，不进录制画面）",
+		obs.OBS_GROUP_CHECKABLE or 1, ind_grp)
 
 	obs.obs_properties_add_button(props, "reset_button", "立即还原画面", reset_clicked)
 
@@ -920,6 +1392,12 @@ function script_defaults(settings)
 	obs.obs_data_set_default_bool(settings, "only_recording", false)
 	obs.obs_data_set_default_bool(settings, "advanced_mode", false)
 	obs.obs_data_set_default_string(settings, "source", "")
+	obs.obs_data_set_default_bool(settings, "indicator", false)
+	obs.obs_data_set_default_int(settings, "indicator_monitor", 0)
+	obs.obs_data_set_default_int(settings, "indicator_position", 8)
+	obs.obs_data_set_default_int(settings, "indicator_offx", 0)
+	obs.obs_data_set_default_int(settings, "indicator_offy", 0)
+	obs.obs_data_set_default_int(settings, "indicator_font", 24)
 end
 
 function script_update(settings)
@@ -941,9 +1419,20 @@ function script_update(settings)
 	origin_x          = obs.obs_data_get_int(settings, "origin_x")
 	origin_y          = obs.obs_data_get_int(settings, "origin_y")
 	scale_filter_mode = obs.obs_data_get_int(settings, "scale_filter_mode")
+	indicator_enabled  = obs.obs_data_get_bool(settings, "indicator")
+	indicator_monitor  = obs.obs_data_get_int(settings, "indicator_monitor")
+	indicator_position = obs.obs_data_get_int(settings, "indicator_position")
+	indicator_offx     = obs.obs_data_get_int(settings, "indicator_offx")
+	indicator_offy     = obs.obs_data_get_int(settings, "indicator_offy")
+	indicator_font     = obs.obs_data_get_int(settings, "indicator_font")
 
 	if zoom_level == nil or zoom_level < 1 then
 		zoom_level = 1
+	end
+	if indicator_font == nil or indicator_font < 12 then
+		indicator_font = 12
+	elseif indicator_font > 48 then
+		indicator_font = 48
 	end
 end
 
@@ -969,4 +1458,8 @@ end
 
 function script_unload()
 	finish_zoom()
+	destroy_indicator_force()
+	if timer_on then
+		stop_timer()
+	end
 end
