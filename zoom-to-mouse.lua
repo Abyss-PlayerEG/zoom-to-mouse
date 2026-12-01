@@ -201,6 +201,7 @@ if ffi_ok and user32 ~= nil and k32 ~= nil then
 			int DwmSetWindowAttribute(void *hwnd, unsigned int attr, const void *value, unsigned int size);
 			int SetWindowPos(void *hwnd, void *insertAfter, int x, int y, int cx, int cy, unsigned int flags);
 			void *CreateRectRgn(int l, int t, int r, int b);
+			void *CreateEllipticRgn(int l, int t, int r, int b);
 			int CombineRgn(void *dst, void *src1, void *src2, int mode);
 		]])
 	end)
@@ -245,6 +246,8 @@ indicator_font     = 24      -- 字号
 -- 放大范围线框（属性面板里的“放大范围线框”可勾选分组）
 wire_enabled = false         -- 是否启用
 wire_color   = 0xFFFFFFFF   -- 边框颜色（OBS 颜色属性：0xAABBGGRR，R 在低字节）
+wire_circle  = true          -- 矩形线框内是否画死区圆环（需线框开启 + 死区>0）
+deadzone     = 100           -- 相机死区半径（物理像素，0=关闭）
 
 -- ------------------------------------------------------------
 -- 运行状态
@@ -307,6 +310,8 @@ local wire_thread  = nil
 local wire_brush   = nil
 local wire_shown   = false
 local wire_rc      = nil     -- 复用的矩形对象
+local wire_c_hwnd  = nil     -- 死区圆环窗口（独立窗口 + 环形区域）
+local wire_c_shown = false
 -- apply() 每帧写入的可视区域（源坐标），线框据此换算成屏幕位置
 local out_ix, out_iy, out_vw, out_vh = 0, 0, 0, 0
 
@@ -371,6 +376,23 @@ local function utf16(s)
 	end
 	units[#units + 1] = 0
 	return ffi.new("wchar_t[?]", #units, units)
+end
+
+-- 相机死区（游戏相机式跟随）：
+--   圆内（含边界）→ 目标即当前位置，相机完全不动，消除鼠标微小抖动；
+--   圆外         → 目标 = 鼠标往回缩一个半径，即“鼠标正好落在圆边上”，
+--                  相机移动到位后即停。配合指数平滑，收敛过程平滑无振荡。
+local function deadzone_target(cx, cy, mx, my, r)
+	if r <= 0 then
+		return mx, my            -- 关闭死区 = 原有行为（直接追随鼠标）
+	end
+	local dx, dy = mx - cx, my - cy
+	local dist = math.sqrt(dx * dx + dy * dy)
+	if dist <= r then
+		return cx, cy            -- 圆内：不移动
+	end
+	-- 圆外：把目标点从鼠标位置沿连线往回退 r，使鼠标落在圆边上
+	return mx - dx / dist * r, my - dy / dist * r
 end
 
 -- 缓动函数：p 为 0~1 的进度
@@ -1027,9 +1049,34 @@ local function create_wire()
 		local nc_off = ffi.new("int[1]", 0)
 		dwmapi.DwmSetWindowAttribute(hwnd, 2, nc_off, 4)
 	end
+
+	-- 死区圆环：独立窗口（需勾选“显示死区圆环”且死区>0），同色、同样不进录制
+	if deadzone > 0 and wire_circle then
+		local d = deadzone * 2
+		local ch = user32.CreateWindowExW(WS_HUD_EX, ind_class_name, nil, WS_HUD_STYLE,
+			0, 0, d, d, nil, nil, k32.GetModuleHandleW(nil), nil)
+		if ch == nil then
+			warn("创建死区圆环失败（不影响矩形线框）")
+		else
+			wire_c_hwnd  = ch
+			wire_c_shown = false
+			if user32.SetWindowDisplayAffinity(ch, 0x11) == 0 then
+				warn("系统不支持把死区圆环排除出捕获画面，它会出现在录制里")
+			end
+			if dwmapi ~= nil then
+				local nc_off = ffi.new("int[1]", 0)
+				dwmapi.DwmSetWindowAttribute(ch, 2, nc_off, 4)
+			end
+		end
+	end
 end
 
 local function destroy_wire()
+	if wire_c_hwnd ~= nil then
+		user32.DestroyWindow(wire_c_hwnd)
+		wire_c_hwnd  = nil
+		wire_c_shown = false
+	end
 	if wire_hwnd == nil then
 		return
 	end
@@ -1046,6 +1093,25 @@ end
 
 -- 脚本卸载时兜底销毁（可能与创建不在同一线程）
 local function destroy_wire_force()
+	-- 死区圆环与矩形同线程创建，用相同策略处理
+	if wire_c_hwnd ~= nil then
+		if not ind_cdef_ok then
+			wire_c_hwnd = nil
+		else
+			local ch = wire_c_hwnd
+			local owner = wire_thread
+			wire_c_hwnd  = nil
+			wire_c_shown = false
+			if owner ~= nil and k32.GetCurrentThreadId() == owner then
+				user32.DestroyWindow(ch)
+			else
+				local res = ffi.new("size_t[1]")
+				if user32.SendMessageTimeoutW(ch, 0x0010, 0, 0, 0x0002, 200, res) == 0 then
+					user32.PostMessageW(ch, 0x0010, 0, 0)
+				end
+			end
+		end
+	end
 	if wire_hwnd == nil or not ind_cdef_ok then
 		wire_hwnd = nil
 		return
@@ -1078,6 +1144,11 @@ local function sync_wire()
 		local ok, err = pcall(create_wire)
 		if not ok then
 			warn("创建放大线框失败：" .. tostring(err))
+			if wire_c_hwnd ~= nil then
+				pcall(function() user32.DestroyWindow(wire_c_hwnd) end)
+				wire_c_hwnd  = nil
+				wire_c_shown = false
+			end
 			if wire_hwnd ~= nil then
 				pcall(function() user32.DestroyWindow(wire_hwnd) end)
 				wire_hwnd = nil
@@ -1093,11 +1164,76 @@ local function sync_wire()
 	end
 end
 
+-- 死区圆环：以可视区域中心为圆心、死区半径为半径的环形窗口
+local function update_wire_circle()
+	if wire_c_hwnd == nil or not ind_cdef_ok or wire_rc == nil then
+		return
+	end
+	local r = deadzone
+	if r < 2 then
+		return
+	end
+	local d = r * 2
+	-- 圆心 = 可视区域（相机）中心的屏幕坐标
+	local cx = out_ix + out_vw / 2 + mon_x + filter_dx
+	local cy = out_iy + out_vh / 2 + mon_y + filter_dy
+	local x = math.floor(cx - r)
+	local y = math.floor(cy - r)
+
+	user32.SetWindowPos(wire_c_hwnd, nil, x, y, d, d,
+		0x0004 + 0x0008 + 0x0010)   -- SWP_NOZORDER | SWP_NOREDRAW | SWP_NOACTIVATE
+
+	-- 环形区域：外圆 - 内圆（同心圆 → 环宽均匀）
+	local t = 3                      -- 环宽（像素）
+	if d <= t * 2 + 2 then
+		t = 1
+	end
+	local outer = gdi32.CreateEllipticRgn(0, 0, d, d)
+	local inner = gdi32.CreateEllipticRgn(t, t, d - t, d - t)
+	gdi32.CombineRgn(outer, outer, inner, 4)   -- RGN_DIFF
+	gdi32.DeleteObject(inner)
+	if user32.SetWindowRgn(wire_c_hwnd, outer, 0) == 0 then
+		gdi32.DeleteObject(outer)
+	end
+
+	-- 首帧先显示再绘制（隐藏窗口没有有效绘制表面）
+	if not wire_c_shown then
+		user32.ShowWindow(wire_c_hwnd, 5)
+		wire_c_shown = true
+	end
+
+	local hdc = user32.GetDC(wire_c_hwnd)
+	if hdc ~= nil then
+		wire_rc.left, wire_rc.top, wire_rc.right, wire_rc.bottom = 0, 0, d, d
+		user32.FillRect(hdc, wire_rc, wire_brush)
+		user32.ReleaseDC(wire_c_hwnd, hdc)
+	end
+
+	local msg = ffi.new("OBS_ZOOM_I_MSG")
+	local n = 0
+	while n < 16 and user32.PeekMessageW(msg, wire_c_hwnd, 0, 0, 1) ~= 0 do
+		user32.DispatchMessageW(msg)
+		n = n + 1
+	end
+end
+
 -- 每帧更新线框位置 / 尺寸 / 颜色（窗口本身即线框：区域镂空）
 local function update_wire()
 	if wire_hwnd == nil or not ind_cdef_ok or wire_broken or wire_rc == nil then
 		return
 	end
+
+	-- 死区圆环（独立容错：圆环出错只隐藏它自己，不影响矩形线框）
+	if wire_c_hwnd ~= nil then
+		local okc, errc = pcall(update_wire_circle)
+		if not okc then
+			warn("死区圆环刷新出错，已隐藏：" .. tostring(errc))
+			pcall(function() user32.DestroyWindow(wire_c_hwnd) end)
+			wire_c_hwnd  = nil
+			wire_c_shown = false
+		end
+	end
+
 	local w, h = out_vw, out_vh
 	if w < 8 or h < 8 then
 		return
@@ -1194,7 +1330,7 @@ on_tick = function()
 		end
 	end
 
-	-- 2) 目标中心
+	-- 2) 目标中心（带相机死区）
 	local tx, ty = nil, nil
 	if state == STATE_OUT then
 		tx = vis_x0 + vis_w0 / 2
@@ -1204,6 +1340,8 @@ on_tick = function()
 		if sx ~= nil then
 			tx = sx - mon_x - filter_dx
 			ty = sy - mon_y - filter_dy
+			-- 死区整形目标点：圆内不动，圆外移到圆边
+			tx, ty = deadzone_target(center.x, center.y, tx, ty, deadzone)
 		end
 	end
 
@@ -1539,6 +1677,13 @@ function script_properties()
 
 	obs.obs_properties_add_int(props, "follow_smooth", "跟随平滑（毫秒，0=立即跟随）", 0, 1000, 10)
 
+	local dz = obs.obs_properties_add_int(props, "deadzone",
+		"相机死区半径（像素，0=关闭）", 0, 1000, 10)
+	if obs.obs_property_set_long_description ~= nil then
+		obs.obs_property_set_long_description(dz,
+			"游戏相机式死区：鼠标在相机中心的圆形范围内时相机完全不动；超出后相机只移动到鼠标正好落在圆边上为止。数值越大越稳定（越迟钝），0 = 恢复紧跟随。")
+	end
+
 	-- 其它选项
 	obs.obs_properties_add_bool(props, "only_recording", "仅在录制/串流时响应快捷键")
 
@@ -1584,6 +1729,7 @@ function script_properties()
 	-- 放大范围线框（可勾选分组：勾上才显示子项）
 	local wire_grp = obs.obs_properties_create()
 	obs.obs_properties_add_color(wire_grp, "wire_color", "边框颜色")
+	obs.obs_properties_add_bool(wire_grp, "wire_circle", "显示死区圆环（需“相机死区半径”> 0）")
 	obs.obs_properties_add_group(props, "wire",
 		"放大范围线框（放大时框出当前显示的源区域，跟随鼠标，不进录制画面）",
 		obs.OBS_GROUP_CHECKABLE or 1, wire_grp)
@@ -1602,6 +1748,7 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "ease_duration", 350)
 	obs.obs_data_set_default_int(settings, "ease_type", 2)
 	obs.obs_data_set_default_int(settings, "follow_smooth", 150)
+	obs.obs_data_set_default_int(settings, "deadzone", 100)
 	obs.obs_data_set_default_int(settings, "scale_filter_mode", 0)
 	obs.obs_data_set_default_int(settings, "origin_x", 0)
 	obs.obs_data_set_default_int(settings, "origin_y", 0)
@@ -1618,6 +1765,7 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "indicator_font", 24)
 	obs.obs_data_set_default_bool(settings, "wire", false)
 	obs.obs_data_set_default_int(settings, "wire_color", 0xFFFFFFFF)
+	obs.obs_data_set_default_bool(settings, "wire_circle", true)
 end
 
 function script_update(settings)
@@ -1632,6 +1780,10 @@ function script_update(settings)
 	ease_duration     = obs.obs_data_get_int(settings, "ease_duration")
 	ease_type         = obs.obs_data_get_int(settings, "ease_type")
 	follow_smooth     = obs.obs_data_get_int(settings, "follow_smooth")
+	deadzone          = obs.obs_data_get_int(settings, "deadzone")
+	if deadzone == nil or deadzone < 0 then
+		deadzone = 0
+	end
 	only_recording    = obs.obs_data_get_bool(settings, "only_recording")
 	advanced_mode     = obs.obs_data_get_bool(settings, "advanced_mode")
 	origin_mode       = obs.obs_data_get_int(settings, "origin_mode")
@@ -1647,6 +1799,7 @@ function script_update(settings)
 	indicator_font     = obs.obs_data_get_int(settings, "indicator_font")
 	wire_enabled       = obs.obs_data_get_bool(settings, "wire")
 	wire_color         = obs.obs_data_get_int(settings, "wire_color")
+	wire_circle        = obs.obs_data_get_bool(settings, "wire_circle")
 
 	if zoom_level == nil or zoom_level < 1 then
 		zoom_level = 1
