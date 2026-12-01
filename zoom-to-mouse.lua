@@ -129,6 +129,7 @@ end
 -- ------------------------------------------------------------
 local ind_cdef_ok = false
 local gdi32       = nil
+local dwmapi      = nil
 
 if ffi_ok and user32 ~= nil and k32 ~= nil then
 	-- WPARAM / LPARAM 是“指针大小”的整数：x64 上 8 字节、x86 上 4 字节
@@ -197,6 +198,7 @@ if ffi_ok and user32 ~= nil and k32 ~= nil then
 			void *GetModuleHandleW(const wchar_t *name);
 			unsigned long GetCurrentThreadId(void);
 			unsigned long GetLastError(void);
+			int DwmSetWindowAttribute(void *hwnd, unsigned int attr, const void *value, unsigned int size);
 		]])
 	end)
 
@@ -204,6 +206,11 @@ if ffi_ok and user32 ~= nil and k32 ~= nil then
 		local ok2, lib = pcall(ffi.load, "gdi32.dll")
 		if ok2 then
 			gdi32 = lib
+			-- dwmapi 可选：用于关闭 DWM 对本窗口的非客户区渲染（阴影双保险）
+			local ok3, lib3 = pcall(ffi.load, "dwmapi.dll")
+			if ok3 then
+				dwmapi = lib3
+			end
 			ind_cdef_ok = true
 		end
 	end
@@ -774,13 +781,17 @@ local function create_indicator()
 
 	-- 窗口类（只注册一次）
 	if not ind_class_ready then
-		ind_class_name = utf16("ZoomToMouseIndicatorWnd")
 		local wc = ffi.new("OBS_ZOOM_I_WNDCLASSEX")
 		wc.cbSize        = ffi.sizeof("OBS_ZOOM_I_WNDCLASSEX")
 		-- 不设 CS_DROPSHADOW：系统阴影画在窗口表面之外，不受
 		-- WDA_EXCLUDEFROMCAPTURE 保护，会漏进录制画面（窗口被排除、阴影却录得到）。
 		-- 边缘定义改用窗口内自绘的 1px 描边（属于窗口内容，同样不会被录到）。
 		wc.style         = 0
+		-- 类名拼上 style：窗口类在进程内一旦注册，样式就改不了了。重载脚本
+		-- 不会重启 OBS，旧版样式的同名类还在进程里，同名注册会失败（1410）
+		-- 却被当成“已存在”接受，旧的阴影样式就一直生效（GetClassInfoA 可实证）。
+		-- 把 style 拼进类名，样式一变就自动注册新类，无需重启 OBS。
+		ind_class_name = utf16(string.format("ZoomToMouseIndicatorWnd_%x", wc.style))
 		wc.hInstance     = k32.GetModuleHandleW(nil)
 		wc.hCursor       = user32.LoadCursorW(nil, ffi.cast("const wchar_t *", 32512))  -- IDC_ARROW
 		wc.lpszClassName = ind_class_name
@@ -841,6 +852,14 @@ local function create_indicator()
 	-- 不进录制画面：WDA_EXCLUDEFROMCAPTURE（Windows 10 2004+）
 	if user32.SetWindowDisplayAffinity(hwnd, 0x11) == 0 then
 		warn("系统不支持把指示器排除出捕获画面，它会出现在录制里")
+	end
+
+	-- 双保险：关闭 DWM 对本窗口的非客户区渲染。若系统给无边框窗口
+	-- 自动补一圈阴影，它和 CS_DROPSHADOW 一样画在窗口表面之外，
+	-- 同样不受 WDA_EXCLUDEFROMCAPTURE 保护、会漏进录制
+	if dwmapi ~= nil then
+		local nc_off = ffi.new("int[1]", 0)                 -- DWMNCRP_DISABLED = 0
+		dwmapi.DwmSetWindowAttribute(hwnd, 2, nc_off, 4)    -- DWMWA_NCRENDERING_POLICY = 2
 	end
 
 	-- GDI 资源
@@ -1246,24 +1265,16 @@ end
 function script_description()
 	-- 说明用 HTML 格式：OBS 的脚本说明框支持 <a> 链接（点击后用默认浏览器打开）
 	-- 注意：HTML 模式下换行必须写 <br>，且开头要用标签包裹，确保被识别为富文本
+	-- 使用方法等详细说明已移到 README，这里保留基本说明、作者与链接
 	local lines = {
 		"<b>放大追踪鼠标（Zoom to Mouse）</b>",
 		"",
 		"按快捷键把画面放大到鼠标位置并持续跟随移动，适合录屏时强调某个操作区域。",
-		"",
-		"使用方法：",
-		"1. 默认留空即可：自动使用当前场景的“显示器捕获”（要手动选源请勾选“高级设置”）",
-		"2. 到 设置 → 键盘快捷键 里给“放大追踪鼠标”绑定一个按键",
-		"3. 支持长按（按住放大、松开还原）和点按（按一次切换）两种方式",
-		"4. 缓动时长控制放大/还原的过渡动画，跟随平滑控制移动时的防抖程度",
-		"5. 多显示器下如果鼠标位置对不上：勾选“高级设置”，把“鼠标原点识别方式”改成“指定显示器”",
-		"6. 可选：勾选“状态指示器”，放大时会在指定显示器的指定位置显示一个悬浮小窗，提示当前倍数",
-		"",
-		"注意：需要系统为 LuaJIT（OBS 自带），并且要用“显示器捕获”源才能自动定位鼠标。",
+		"详细使用方法与配置说明见 GitHub 仓库的 README。",
 		"",
 		"作者：PlayerEG",
 		'Bilibili：<a href="https://space.bilibili.com/520500365">https://space.bilibili.com/520500365</a>',
-		'GitHub：<a href="https://github.com/Abyss-PlayerEG">https://github.com/Abyss-PlayerEG</a>',
+		'GitHub：<a href="https://github.com/Abyss-PlayerEG/zoom-to-mouse">https://github.com/Abyss-PlayerEG/zoom-to-mouse</a>',
 	}
 	return table.concat(lines, "<br>")
 end
