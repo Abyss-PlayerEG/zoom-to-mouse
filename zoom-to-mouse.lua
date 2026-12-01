@@ -199,6 +199,9 @@ if ffi_ok and user32 ~= nil and k32 ~= nil then
 			unsigned long GetCurrentThreadId(void);
 			unsigned long GetLastError(void);
 			int DwmSetWindowAttribute(void *hwnd, unsigned int attr, const void *value, unsigned int size);
+			int SetWindowPos(void *hwnd, void *insertAfter, int x, int y, int cx, int cy, unsigned int flags);
+			void *CreateRectRgn(int l, int t, int r, int b);
+			int CombineRgn(void *dst, void *src1, void *src2, int mode);
 		]])
 	end)
 
@@ -239,6 +242,9 @@ indicator_position = 8       -- 九宫格位置 0~8，默认右下角
 indicator_offx     = 0       -- 水平偏移（像素，正数向右）
 indicator_offy     = 0       -- 垂直偏移（像素，正数向下）
 indicator_font     = 24      -- 字号
+-- 放大范围线框（属性面板里的“放大范围线框”可勾选分组）
+wire_enabled = false         -- 是否启用
+wire_color   = 0xFFFFFFFF   -- 边框颜色（OBS 颜色属性：0xAABBGGRR，R 在低字节）
 
 -- ------------------------------------------------------------
 -- 运行状态
@@ -291,6 +297,18 @@ local ind_ww, ind_hh = 0, 0
 local ind_class_ready = false
 local ind_class_name  = nil   -- 常驻引用，防止 GC 后指针失效
 local ind_face_name   = nil
+
+-- 放大范围线框运行状态
+local wire_wanted  = false
+local wire_failed  = false
+local wire_broken  = false
+local wire_hwnd    = nil
+local wire_thread  = nil
+local wire_brush   = nil
+local wire_shown   = false
+local wire_rc      = nil     -- 复用的矩形对象
+-- apply() 每帧写入的可视区域（源坐标），线框据此换算成屏幕位置
+local out_ix, out_iy, out_vw, out_vh = 0, 0, 0, 0
 
 local on_tick  -- 前置声明，后面再赋值
 
@@ -638,8 +656,9 @@ local function finish_zoom()
 	orig_filter = nil
 	state       = STATE_NONE
 	ind_wanted  = false
-	-- 指示器窗口若还在，交给 on_tick 下一拍销毁后再停表
-	if ind_hwnd == nil then
+	wire_wanted = false
+	-- 悬浮窗口若还在，交给 on_tick 下一拍销毁后再停表
+	if ind_hwnd == nil and wire_hwnd == nil then
 		stop_timer()
 	end
 end
@@ -667,6 +686,9 @@ local function apply()
 	ix = clamp(vis_x0, max_ix, ix)
 	iy = clamp(vis_y0, max_iy, iy)
 
+	-- 记录本帧可视区域（供放大范围线框换算屏幕位置）
+	out_ix, out_iy, out_vw, out_vh = ix, iy, vis_w, vis_h
+
 	tmp_crop.left   = ix
 	tmp_crop.top    = iy
 	tmp_crop.right  = base_w - ix - vis_w
@@ -682,8 +704,48 @@ local function apply()
 end
 
 -- ------------------------------------------------------------
--- 悬浮状态指示器：实现
+-- 悬浮 HUD 窗口：指示器与放大线框共用的样式与窗口类
 -- （创建 / 绘制 / 销毁只在 on_tick 里调用，保证与窗口同一线程）
+-- ------------------------------------------------------------
+local WS_HUD_STYLE = 0x80000000              -- WS_POPUP
+local WS_HUD_EX    = 0x00000008 + 0x00000080 -- WS_EX_TOPMOST + WS_EX_TOOLWINDOW
+	+ 0x00000020 + 0x08000000                 -- WS_EX_TRANSPARENT + WS_EX_NOACTIVATE（点击穿透、不抢焦点）
+
+-- 注册悬浮窗口类（指示器与线框共用，只注册一次）
+local function ensure_window_class()
+	if ind_class_ready then
+		return
+	end
+	local wc = ffi.new("OBS_ZOOM_I_WNDCLASSEX")
+	wc.cbSize        = ffi.sizeof("OBS_ZOOM_I_WNDCLASSEX")
+	-- 不设 CS_DROPSHADOW：系统阴影画在窗口表面之外，不受
+	-- WDA_EXCLUDEFROMCAPTURE 保护，会漏进录制画面（窗口被排除、阴影却录得到）。
+	-- 边缘定义改用窗口内自绘的 1px 描边（属于窗口内容，同样不会被录到）。
+	wc.style         = 0
+	-- 类名拼上 style：窗口类在进程内一旦注册，样式就改不了了。重载脚本
+	-- 不会重启 OBS，旧版样式的同名类还在进程里，同名注册会失败（1410）
+	-- 却被当成“已存在”接受，旧的阴影样式就一直生效（GetClassInfoA 可实证）。
+	-- 把 style 拼进类名，样式一变就自动注册新类，无需重启 OBS。
+	ind_class_name = utf16(string.format("ZoomToMouseIndicatorWnd_%x", wc.style))
+	wc.hInstance     = k32.GetModuleHandleW(nil)
+	wc.hCursor       = user32.LoadCursorW(nil, ffi.cast("const wchar_t *", 32512))  -- IDC_ARROW
+	wc.lpszClassName = ind_class_name
+	-- 窗口过程用系统的 DefWindowProcW：不注册 Lua 回调，卸载绝无崩溃风险
+	local okw, wnd = pcall(ffi.cast, "OBS_ZOOM_I_WNDPROC", user32.DefWindowProcW)
+	if okw then
+		wc.lpfnWndProc = wnd
+	else
+		wc.lpfnWndProc = user32.DefWindowProcW
+	end
+	local atom = user32.RegisterClassExW(wc)
+	if atom == 0 and k32.GetLastError() ~= 1410 then          -- 1410 = 类已存在
+		error("RegisterClassExW 失败，错误码 " .. k32.GetLastError())
+	end
+	ind_class_ready = true
+end
+
+-- ------------------------------------------------------------
+-- 悬浮状态指示器：实现
 -- ------------------------------------------------------------
 local function build_indicator_text()
 	if state == STATE_OUT then
@@ -779,35 +841,8 @@ local function create_indicator()
 		error("没有检测到任何显示器")
 	end
 
-	-- 窗口类（只注册一次）
-	if not ind_class_ready then
-		local wc = ffi.new("OBS_ZOOM_I_WNDCLASSEX")
-		wc.cbSize        = ffi.sizeof("OBS_ZOOM_I_WNDCLASSEX")
-		-- 不设 CS_DROPSHADOW：系统阴影画在窗口表面之外，不受
-		-- WDA_EXCLUDEFROMCAPTURE 保护，会漏进录制画面（窗口被排除、阴影却录得到）。
-		-- 边缘定义改用窗口内自绘的 1px 描边（属于窗口内容，同样不会被录到）。
-		wc.style         = 0
-		-- 类名拼上 style：窗口类在进程内一旦注册，样式就改不了了。重载脚本
-		-- 不会重启 OBS，旧版样式的同名类还在进程里，同名注册会失败（1410）
-		-- 却被当成“已存在”接受，旧的阴影样式就一直生效（GetClassInfoA 可实证）。
-		-- 把 style 拼进类名，样式一变就自动注册新类，无需重启 OBS。
-		ind_class_name = utf16(string.format("ZoomToMouseIndicatorWnd_%x", wc.style))
-		wc.hInstance     = k32.GetModuleHandleW(nil)
-		wc.hCursor       = user32.LoadCursorW(nil, ffi.cast("const wchar_t *", 32512))  -- IDC_ARROW
-		wc.lpszClassName = ind_class_name
-		-- 窗口过程用系统的 DefWindowProcW：不注册 Lua 回调，卸载绝无崩溃风险
-		local okw, wnd = pcall(ffi.cast, "OBS_ZOOM_I_WNDPROC", user32.DefWindowProcW)
-		if okw then
-			wc.lpfnWndProc = wnd
-		else
-			wc.lpfnWndProc = user32.DefWindowProcW
-		end
-		local atom = user32.RegisterClassExW(wc)
-		if atom == 0 and k32.GetLastError() ~= 1410 then          -- 1410 = 类已存在
-			error("RegisterClassExW 失败，错误码 " .. k32.GetLastError())
-		end
-		ind_class_ready = true
-	end
+	-- 窗口类（指示器与线框共用）
+	ensure_window_class()
 
 	-- 窗口尺寸与位置（九宫格 + 偏移）
 	local ww = math.max(120, indicator_font * 7)
@@ -825,13 +860,7 @@ local function create_indicator()
 	x = x + indicator_offx
 	y = y + indicator_offy
 
-	local EX = 0x00000008     -- WS_EX_TOPMOST     置顶
-		+ 0x00000080          -- WS_EX_TOOLWINDOW  不进任务栏 / Alt+Tab
-		+ 0x00000020          -- WS_EX_TRANSPARENT 点击穿透
-		+ 0x08000000          -- WS_EX_NOACTIVATE  不抢焦点
-	local WS_POPUP = 0x80000000
-
-	local hwnd = user32.CreateWindowExW(EX, ind_class_name, nil, WS_POPUP,
+	local hwnd = user32.CreateWindowExW(WS_HUD_EX, ind_class_name, nil, WS_HUD_STYLE,
 		x, y, ww, hh, nil, nil, k32.GetModuleHandleW(nil), nil)
 	if hwnd == nil then
 		error("CreateWindowExW 失败，错误码 " .. k32.GetLastError())
@@ -956,13 +985,180 @@ local function sync_indicator()
 	end
 end
 
+-- ------------------------------------------------------------
+-- 放大范围线框：实现
+-- 矩形框 = 当前正在被放大的源区域（可视区域）。显示器捕获下
+-- 源坐标与物理屏幕坐标一一对应，换算到屏幕后就是“桌面上此刻
+-- 被放大显示的那块地方”，随缩放中心跟随鼠标移动。
+-- 窗口区域做成“回”字形（外框减内框），内部完全镂空透出桌面；
+-- 同样用 WDA_EXCLUDEFROMCAPTURE 排除出录制。
+-- ------------------------------------------------------------
+local function create_wire()
+	if not ind_cdef_ok then
+		error("系统 FFI 不可用")
+	end
+	if wire_brush ~= nil then
+		gdi32.DeleteObject(wire_brush)
+		wire_brush = nil
+	end
+	ensure_window_class()
+
+	-- OBS 颜色属性存储为 0xAABBGGRR（R 在低字节），与 GDI COLORREF
+	-- 0x00BBGGRR 的低 3 字节完全一致，直接掩码即可
+	wire_brush = gdi32.CreateSolidBrush(bit.band(wire_color, 0x00FFFFFF))
+
+	local hwnd = user32.CreateWindowExW(WS_HUD_EX, ind_class_name, nil, WS_HUD_STYLE,
+		0, 0, 16, 16, nil, nil, k32.GetModuleHandleW(nil), nil)
+	if hwnd == nil then
+		error("CreateWindowExW 失败，错误码 " .. k32.GetLastError())
+	end
+	wire_hwnd    = hwnd
+	wire_thread  = k32.GetCurrentThreadId()
+	wire_broken  = false
+	wire_shown   = false
+	wire_rc      = ffi.new("OBS_ZOOM_I_RECT")
+
+	-- 不进录制画面：WDA_EXCLUDEFROMCAPTURE（Windows 10 2004+）
+	if user32.SetWindowDisplayAffinity(hwnd, 0x11) == 0 then
+		warn("系统不支持把放大线框排除出捕获画面，它会出现在录制里")
+	end
+	-- 双保险：关闭 DWM 对本窗口的非客户区渲染
+	if dwmapi ~= nil then
+		local nc_off = ffi.new("int[1]", 0)
+		dwmapi.DwmSetWindowAttribute(hwnd, 2, nc_off, 4)
+	end
+end
+
+local function destroy_wire()
+	if wire_hwnd == nil then
+		return
+	end
+	user32.DestroyWindow(wire_hwnd)     -- 在 on_tick 里调用，必然与创建同线程
+	wire_hwnd   = nil
+	wire_thread = nil
+	wire_shown  = false
+	wire_rc     = nil
+	if wire_brush ~= nil then
+		gdi32.DeleteObject(wire_brush)
+		wire_brush = nil
+	end
+end
+
+-- 脚本卸载时兜底销毁（可能与创建不在同一线程）
+local function destroy_wire_force()
+	if wire_hwnd == nil or not ind_cdef_ok then
+		wire_hwnd = nil
+		return
+	end
+	local hwnd  = wire_hwnd
+	local owner = wire_thread
+	wire_hwnd   = nil
+	wire_thread = nil
+	if wire_brush ~= nil then
+		gdi32.DeleteObject(wire_brush)
+		wire_brush = nil
+	end
+	if owner ~= nil and k32.GetCurrentThreadId() == owner then
+		user32.DestroyWindow(hwnd)       -- 同线程：直接销毁
+	else
+		-- 跨线程：有界等待对方消息循环处理 WM_CLOSE（走系统窗口过程，无 Lua 回调）
+		local res = ffi.new("size_t[1]")
+		if user32.SendMessageTimeoutW(hwnd, 0x0010, 0, 0, 0x0002, 200, res) == 0 then
+			user32.PostMessageW(hwnd, 0x0010, 0, 0)
+		end
+	end
+end
+
+-- 每拍同步：按需创建 / 销毁
+local function sync_wire()
+	if not ind_cdef_ok then
+		return
+	end
+	if wire_wanted and wire_hwnd == nil and not wire_failed then
+		local ok, err = pcall(create_wire)
+		if not ok then
+			warn("创建放大线框失败：" .. tostring(err))
+			if wire_hwnd ~= nil then
+				pcall(function() user32.DestroyWindow(wire_hwnd) end)
+				wire_hwnd = nil
+			end
+			if wire_brush ~= nil then
+				gdi32.DeleteObject(wire_brush)
+				wire_brush = nil
+			end
+			wire_failed = true
+		end
+	elseif not wire_wanted and wire_hwnd ~= nil then
+		destroy_wire()
+	end
+end
+
+-- 每帧更新线框位置 / 尺寸 / 颜色（窗口本身即线框：区域镂空）
+local function update_wire()
+	if wire_hwnd == nil or not ind_cdef_ok or wire_broken or wire_rc == nil then
+		return
+	end
+	local w, h = out_vw, out_vh
+	if w < 8 or h < 8 then
+		return
+	end
+	local x = out_ix + mon_x + filter_dx
+	local y = out_iy + mon_y + filter_dy
+
+	local ok, err = pcall(function()
+		-- 移动 + 改尺寸（NOREDRAW：内容由我们自己画，避免闪烁）
+		user32.SetWindowPos(wire_hwnd, nil, x, y, w, h,
+			0x0004 + 0x0008 + 0x0010)   -- SWP_NOZORDER | SWP_NOREDRAW | SWP_NOACTIVATE
+
+		-- “回”字形区域：外框 - 内框 → 内部完全镂空，桌面直接透出
+		local t = 3                      -- 边框厚度（像素）
+		if w <= t * 2 or h <= t * 2 then
+			t = 1
+		end
+		local outer = gdi32.CreateRectRgn(0, 0, w, h)
+		local inner = gdi32.CreateRectRgn(t, t, w - t, h - t)
+		gdi32.CombineRgn(outer, outer, inner, 4)   -- RGN_DIFF：外框减内框
+		gdi32.DeleteObject(inner)
+		if user32.SetWindowRgn(wire_hwnd, outer, 0) == 0 then
+			gdi32.DeleteObject(outer)
+		end
+
+		-- 首帧先显示再绘制：隐藏窗口没有有效绘制表面，画了也白画
+		if not wire_shown then
+			user32.ShowWindow(wire_hwnd, 5)   -- SW_SHOW
+			wire_shown = true
+		end
+
+		-- 填色（区域裁剪后只有边框像素可见）
+		local hdc = user32.GetDC(wire_hwnd)
+		if hdc ~= nil then
+			wire_rc.left, wire_rc.top, wire_rc.right, wire_rc.bottom = 0, 0, w, h
+			user32.FillRect(hdc, wire_rc, wire_brush)
+			user32.ReleaseDC(wire_hwnd, hdc)
+		end
+
+		-- 泵本窗口消息（只取自己的 hwnd，不碰 OBS 主线程事件）
+		local msg = ffi.new("OBS_ZOOM_I_MSG")
+		local n = 0
+		while n < 16 and user32.PeekMessageW(msg, wire_hwnd, 0, 0, 1) ~= 0 do
+			user32.DispatchMessageW(msg)
+			n = n + 1
+		end
+	end)
+	if not ok then
+		wire_broken = true
+		warn("放大线框刷新出错，已停止：" .. tostring(err))
+	end
+end
+
 on_tick = function()
-	-- 0) 悬浮指示器：创建 / 重绘 / 销毁只在这里做，保证与窗口同一线程
+	-- 0) 悬浮 HUD：创建 / 重绘 / 销毁只在这里做，保证与窗口同一线程
 	sync_indicator()
+	sync_wire()
 
 	if state == STATE_NONE then
-		-- 放大已结束，只剩指示器窗口待销毁；销毁完就停表
-		if ind_hwnd == nil then
+		-- 放大已结束，只剩悬浮窗口待销毁；全部销毁完就停表
+		if ind_hwnd == nil and wire_hwnd == nil then
 			stop_timer()
 		end
 		return
@@ -1024,6 +1220,8 @@ on_tick = function()
 	if not apply() then
 		warn("找不到源，已停止放大")
 		finish_zoom()
+	else
+		update_wire()      -- 用本帧的可视区域更新放大线框
 	end
 end
 
@@ -1159,9 +1357,11 @@ local function request_zoom_in()
 		end
 	end
 
-	-- 悬浮状态指示器：本次放大期间显示
-	ind_failed = false
-	ind_wanted = indicator_enabled
+	-- 悬浮状态指示器 / 放大范围线框：本次放大期间显示
+	ind_failed  = false
+	ind_wanted  = indicator_enabled
+	wire_failed = false
+	wire_wanted = wire_enabled
 
 	zc        = 1
 	anim_from = 1
@@ -1381,6 +1581,13 @@ function script_properties()
 		"状态指示器（放大时在指定显示器上显示当前倍数，不进录制画面）",
 		obs.OBS_GROUP_CHECKABLE or 1, ind_grp)
 
+	-- 放大范围线框（可勾选分组：勾上才显示子项）
+	local wire_grp = obs.obs_properties_create()
+	obs.obs_properties_add_color(wire_grp, "wire_color", "边框颜色")
+	obs.obs_properties_add_group(props, "wire",
+		"放大范围线框（放大时框出当前显示的源区域，跟随鼠标，不进录制画面）",
+		obs.OBS_GROUP_CHECKABLE or 1, wire_grp)
+
 	obs.obs_properties_add_button(props, "reset_button", "立即还原画面", reset_clicked)
 
 	-- 按当前模式设置初始可见性
@@ -1409,6 +1616,8 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "indicator_offx", 0)
 	obs.obs_data_set_default_int(settings, "indicator_offy", 0)
 	obs.obs_data_set_default_int(settings, "indicator_font", 24)
+	obs.obs_data_set_default_bool(settings, "wire", false)
+	obs.obs_data_set_default_int(settings, "wire_color", 0xFFFFFFFF)
 end
 
 function script_update(settings)
@@ -1436,6 +1645,8 @@ function script_update(settings)
 	indicator_offx     = obs.obs_data_get_int(settings, "indicator_offx")
 	indicator_offy     = obs.obs_data_get_int(settings, "indicator_offy")
 	indicator_font     = obs.obs_data_get_int(settings, "indicator_font")
+	wire_enabled       = obs.obs_data_get_bool(settings, "wire")
+	wire_color         = obs.obs_data_get_int(settings, "wire_color")
 
 	if zoom_level == nil or zoom_level < 1 then
 		zoom_level = 1
@@ -1470,6 +1681,7 @@ end
 function script_unload()
 	finish_zoom()
 	destroy_indicator_force()
+	destroy_wire_force()
 	if timer_on then
 		stop_timer()
 	end
