@@ -4,7 +4,8 @@
 
 - 作者：**PlayerEG**、**墨辰汐呀_**
 - Bilibili：https://space.bilibili.com/520500365 （PlayerEG）、https://space.bilibili.com/297515918 （墨辰汐呀_）
-- GitHub：https://github.com/Abyss-PlayerEG/zoom-to-mouse
+- GitHub：https://github.com/Abyss-PlayerEG
+- 许可证：GPL-2.0（详见 [LICENSE](LICENSE)）/zoom-to-mouse
 
 ---
 
@@ -148,6 +149,7 @@ A：OBS → **帮助 → 日志文件**，搜索 `[放大追踪鼠标]` 可以�
 ```
 zoom-to-mouse/
 ├── zoom-to-mouse.lua   # 脚本本体
+├── LICENSE             # GPL-2.0 许可证
 └── README.md
 ```
 
@@ -161,3 +163,9 @@ zoom-to-mouse/
 **墨辰汐呀_**
 
 - Bilibili：https://space.bilibili.com/297515918
+
+## 许可证
+
+本项目基于 **GNU General Public License v2.0**（[GPL-2.0](LICENSE)）开源发布。
+
+你可以自由地使用、修改和分发本项目，但必须以 GPL-2.0 许可证开放源码，且保留版权声明与许可证文本。本项目不提供任何担保。
