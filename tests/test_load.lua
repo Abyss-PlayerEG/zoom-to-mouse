@@ -86,6 +86,7 @@ assert(defaults["indicator"] == false, "indicator 默认值应为 false")
 assert(defaults["deadzone"] == 100, "deadzone 默认值应为 100")
 assert(defaults["fake_cursor"] == 0, "fake_cursor 默认值应为 0")
 assert(defaults["fake_cursor_size"] == 100, "fake_cursor_size 默认值应为 100")
+assert(defaults["fake_cursor_smooth"] == true, "fake_cursor_smooth 默认值应为 true（柔和手感默认开）")
 assert(defaults["wire_circle"] == true, "wire_circle 默认值应为 true")
 print("[3] script_defaults OK（indicator/wire/deadzone/fake_cursor 齐全）")
 
@@ -93,7 +94,8 @@ print("[3] script_defaults OK（indicator/wire/deadzone/fake_cursor 齐全）")
 local props = script_properties()
 assert(props ~= nil, "script_properties 返回 nil")
 for _, k in ipairs({ "advanced_mode", "zoom_level", "follow_smooth", "deadzone",
-	"fake_cursor", "fake_cursor_size", "indicator", "wire", "wire_circle", "reset_button" }) do
+	"fake_cursor", "fake_cursor_size", "fake_cursor_smooth", "indicator", "wire",
+	"wire_circle", "reset_button" }) do
 	assert(prop_names[k], "属性缺少 " .. k)
 end
 assert(prop_names["zoom_mode"] == nil, "zoom_mode 属性应已移除")
@@ -101,6 +103,8 @@ print("[4] script_properties OK")
 
 -- ========== 5. script_update ==========
 script_update({})
+-- mock 的 obs_data_get_bool 恒返回 false → 读到 false 说明接线成功（初始值为 true）
+assert(fake_cursor_smooth == false, "script_update 应读取 fake_cursor_smooth")
 print("[5] script_update OK")
 
 -- ========== 6. script_description / script_unload ==========
