@@ -163,6 +163,7 @@ zoom-to-mouse/
 **墨辰汐呀_**
 
 - Bilibili：https://space.bilibili.com/297515918
+- GitHub：https://github.com/SumiTatsuShio
 
 ## 许可证
 
