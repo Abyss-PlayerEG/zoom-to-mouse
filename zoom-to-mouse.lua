@@ -359,18 +359,16 @@ local fake_name = "虚拟光标（脚本托管）"  -- 固定名（也是场景�
 local fake_src = nil           -- 脚本托管的图像源
 local fake_last_file = nil     -- 导出的 TGA 路径（UTF-8，给图像源用）
 local fake_hot_x, fake_hot_y = 0, 0
-local fake_w, fake_h = 32, 32
-local fake_sx, fake_sy = nil, nil  -- 平滑中的光标位置（源坐标）
 local fake_last_ms = nil
 local fake_bounce_t = -1       -- >=0 表示点击弹跳进行中
 local fake_btn_last = false
-local fake_shown = false       -- 场景项当前可见性（避免重复 set_visible）
 local fake_cap_off = {}        -- [源名] = 被关掉的 capture_cursor 原值
 local cur_ox, cur_oy = 0, 0    -- 光标映射用的监视器原点（缓存）
 local cur_fdx, cur_fdy = 0, 0
 local cur_target_name = nil    -- 当前场景的目标显示器源名
 local fake_pos_v = nil         -- 复用 vec2（位置）
 local fake_scale_v = nil       -- 复用 vec2（缩放）
+local fake_draw = nil          -- 复用画面绘制矩阵
 local fake_scene_name = nil    -- 虚拟光标项所在的场景名（用于跨场景隐藏）
 local fake_origin_retry_ms = nil -- 目标源解析自愈重试计时
 local fake_diag_done = false   -- 光标管线一次性诊断是否已打印
@@ -379,7 +377,6 @@ local fake_cursor_capture_restore_all
 local fake_cursor_set_shown
 -- apply() 每帧写入的可视区域（源坐标），线框据此换算成屏幕位置
 local out_ix, out_iy, out_vw, out_vh = 0, 0, 0, 0
-local out_clamped = false       -- 本帧视图是否被压在屏幕边缘（相机无法再跟随）
 
 local on_tick  -- 前置声明，后面再赋值
 
@@ -525,108 +522,6 @@ local function get_item_pos(item)
 		return { x = tonumber(o.x), y = tonumber(o.y) }
 	end
 	return nil
-end
-
--- ---- 以下两个为纯函数（逻辑与 OBS obs-scene.c 一一对应，便于单测）----
-
--- add_alignment 复刻（obs-scene.c）
-local function add_alignment_offset(ox, oy, align, cx, cy)
-	if bit.band(align, 8) ~= 0 then          -- OBS_ALIGN_RIGHT
-		ox = ox + cx
-	elseif bit.band(align, 4) == 0 then       -- 既非左也非右 → 水平居中
-		ox = ox + math.floor(cx / 2)
-	end
-	if bit.band(align, 2) ~= 0 then          -- OBS_ALIGN_BOTTOM
-		oy = oy + cy
-	elseif bit.band(align, 1) == 0 then       -- 既非上也非下 → 垂直居中
-		oy = oy + math.floor(cy / 2)
-	end
-	return ox, oy
-end
-
--- calculate_bounds_data 的缩放部分复刻：场景项设置了 bounds 时，OBS 渲染会
--- 用 bounds 重算缩放，get_scale 返回值 ≠ 渲染实际值 → 虚拟光标会按比例偏移
-local function bounds_effective_scale(cw, ch, sx, sy, bx, by, t)
-	if t == nil or t == 0 or bx <= 0 or by <= 0 then
-		return sx, sy
-	end
-	local width = math.abs(cw * sx)
-	local height = math.abs(ch * sy)
-	if t == 6 and (width > bx or height > by) then
-		t = 2                                     -- MAX_ONLY → SCALE_INNER
-	end
-	if t == 2 or t == 3 then                     -- SCALE_INNER / SCALE_OUTER
-		local use_width = (bx / by) < (width / height)
-		if t == 3 then use_width = not use_width end
-		local mul = use_width and (bx / width) or (by / height)
-		sx, sy = sx * mul, sy * mul
-	elseif t == 4 then                           -- SCALE_TO_WIDTH
-		local mul = bx / width
-		sx, sy = sx * mul, sy * mul
-	elseif t == 5 then                           -- SCALE_TO_HEIGHT
-		local mul = by / height
-		sx, sy = sx * mul, sy * mul
-	elseif t == 1 then                           -- STRETCH
-		sx = (sx < 0) and -(bx / cw) or (bx / cw)
-		sy = (sy < 0) and -(by / ch) or (by / ch)
-	end
-	return sx, sy
-end
-
--- 获取场景项“渲染真实缩放 + 锚点偏移”：
---   默认（bounds=无 且 对齐=左上）→ 直接返回 get_scale 与 (0,0)，与原公式完全一致
---   否则按 OBS obs-scene.c 的 calculate_bounds_data / add_alignment 复刻
--- 返回 nil 表示读取失败（调用方回退原值）
-local function get_item_render_transform(item)
-	local sc = get_item_scale(item)
-	local crop = get_item_crop(item)
-	if sc == nil or crop == nil then
-		return nil
-	end
-	local align = 0
-	if obs.obs_sceneitem_get_alignment ~= nil then
-		align = obs.obs_sceneitem_get_alignment(item) or 0
-	end
-	local btype = 0
-	if obs.obs_sceneitem_get_bounds_type ~= nil then
-		btype = obs.obs_sceneitem_get_bounds_type(item) or 0
-	end
-	if btype == 0 and align == 5 then            -- 默认路径（左上对齐、无边界）：零改动
-		return sc.x, sc.y, 0, 0
-	end
-
-	local src = obs.obs_sceneitem_get_source(item)
-	local w = obs.obs_source_get_width(src)
-	local h = obs.obs_source_get_height(src)
-	if w == 0 then w = obs.obs_source_get_base_width(src) end
-	if h == 0 then h = obs.obs_source_get_base_height(src) end
-	local cw = w - crop.left - crop.right
-	local ch = h - crop.top - crop.bottom
-	if cw <= 0 or ch <= 0 then
-		return sc.x, sc.y, 0, 0
-	end
-
-	local sx, sy = sc.x, sc.y
-	local ox, oy = 0, 0
-	local fw, fh = cw * math.abs(sx), ch * math.abs(sy)
-	if btype ~= 0 and obs.obs_sceneitem_get_bounds ~= nil then
-		local bounds = read_struct(obs.obs_sceneitem_get_bounds, item, obs.vec2)
-		if bounds ~= nil and bounds.x > 0 and bounds.y > 0 then
-			sx, sy = bounds_effective_scale(cw, ch, sx, sy, bounds.x, bounds.y, btype)
-			fw, fh = bounds.x, bounds.y           -- bounds 模式下显示尺寸 = bounds
-			-- bounds_align 对锚点的修正（C: add_alignment(origin, bounds_align, -width_diff, -height_diff)）
-			local wdiff = bounds.x - math.abs(cw * sx)
-			local hdiff = bounds.y - math.abs(ch * sy)
-			local balign = 0
-			if obs.obs_sceneitem_get_bounds_alignment ~= nil then
-				balign = obs.obs_sceneitem_get_bounds_alignment(item) or 0
-			end
-			ox, oy = add_alignment_offset(ox, oy, balign, -math.floor(wdiff), -math.floor(hdiff))
-		end
-	end
-	-- 项自身对齐对锚点的修正（draw_transform: translate(-origin) → 锚点 = pos − origin）
-	ox, oy = add_alignment_offset(ox, oy, align, math.floor(fw), math.floor(fh))
-	return sx, sy, ox, oy
 end
 
 -- 已有的裁剪滤镜会改变画面起点，这里算出偏移量
@@ -882,7 +777,6 @@ local function apply()
 
 	local ix = math.floor(center.x - vis_w / 2 + 0.5)
 	local iy = math.floor(center.y - vis_h / 2 + 0.5)
-	local ux, uy = ix, iy
 
 	-- 不超出原始可见区域（这样不会露出被裁掉的内容）
 	local max_ix = vis_x0 + vis_w0 - vis_w
@@ -891,9 +785,6 @@ local function apply()
 	if max_iy < vis_y0 then max_iy = vis_y0 end
 	ix = clamp(vis_x0, max_ix, ix)
 	iy = clamp(vis_y0, max_iy, iy)
-
-	-- 视图是否被压在屏幕边缘（相机想跟但被边界挡住）
-	out_clamped = (ix ~= ux) or (iy ~= uy)
 
 	-- 记录本帧可视区域（供放大范围线框换算屏幕位置）
 	out_ix, out_iy, out_vw, out_vh = ix, iy, vis_w, vis_h
@@ -1477,13 +1368,8 @@ end
 -- ============================================================
 -- 虚拟光标：真光标不进录制（capture_cursor 关闭），由脚本生成的虚拟光标替代
 --
--- 位置规则：
---   1. 目标 = 真光标经“场景项变换 pos + (src−crop)×scale”映射到画布的位置，
---      放大期间用 follow_smooth 平滑收敛过去（最终停在真实位置）
---   2. 放大期间目标钳制在“可视区域中心 ± 死区半径”的圆内
---      （与放大线框画的死区圆环是同一个圆）；非放大时不钳制
---   3. 形态/显隐实时取自 GetCursorInfo（指针、手形等任意形态自动跟随）
---   4. 点击（左/右键按下沿）触发 260ms 的 Q 弹跳动（复用 ease 曲线）
+-- 用采集源的实际绘制矩阵把真光标热点映射到画布。
+-- 平滑和死区只作用于相机，点击动画围绕热点缩放。
 -- ============================================================
 
 -- 关闭 / 恢复某源的“捕获鼠标”（记录原值，恢复时写回）
@@ -1505,6 +1391,9 @@ local function fake_cursor_capture_set(src, off)
 		end
 		local orig = obs.obs_data_get_bool(s, "capture_cursor")
 		obs.obs_data_release(s)
+		if not orig then
+			return                     -- 属性已经关闭，避免让采集源重新初始化
+		end
 		fake_cap_off[name] = orig
 		local d = obs.obs_data_create()
 		obs.obs_data_set_bool(d, "capture_cursor", false)
@@ -1732,7 +1621,6 @@ local function fake_cursor_export_inner(icon)
 
 	fake_hot_x = tonumber(icon.xHotspot) or 0
 	fake_hot_y = tonumber(icon.yHotspot) or 0
-	fake_w, fake_h = w, h
 	fake_last_file = path_u8
 	return true
 end
@@ -1762,10 +1650,6 @@ local function bounce_scale(p)
 	else
 		return 1.18 + (1.0 -1.18) * ease((p -0.6) /0.4,3)            -- 回落
 	end
-end
-
-local function bounce_hop(p)
-	return -0.22 * math.sin(math.pi * math.min(p /0.7,1))
 end
 
 -- 查找虚拟光标场景项（优先记录的场景，兜底当前场景）
@@ -1800,41 +1684,79 @@ local function fake_cursor_find_item()
 	return item
 end
 
--- 设置虚拟光标项可见性（带防抖；未给 item 时自行查找）
+-- 设置虚拟光标项可见性（未给 item 时自行查找）
 fake_cursor_set_shown = function(v, item)
-	if fake_shown == v then
-		return
-	end
-	fake_shown = v
 	if fake_src == nil then
 		return
 	end
 	if item == nil then
 		item = fake_cursor_find_item()
 	end
-	if item ~= nil then
+	if item ~= nil and obs.obs_sceneitem_visible(item) ~= v then
 		obs.obs_sceneitem_set_visible(item, v)
 	end
 end
 
--- 虚拟光标死区钳制：
---   视图被压在屏幕边缘（相机无法再跟随）→ 直接用真实光标位置，否则光标
---   会永远卡在圆边上出不来；否则钳制到“中心 ± 半径”的圆内（与相机死区一致）
-local function fake_cursor_clamp(sx, sy, ccx, ccy, r, view_clamped)
-	if view_clamped or r <= 0 then
-		return sx, sy
+-- OBS 的绘制矩阵以裁剪后的纹理左上角为原点。边界裁剪是场景项裁剪之外的另一层。
+local function cursor_bounds_crop(size, scale, bound, alignment, near, far)
+	local overdraw = size * math.abs(scale) - bound
+	if overdraw <= 0.1 then
+		return 0, 0
 	end
-	local dx, dy = sx - ccx, sy - ccy
-	local d = math.sqrt(dx * dx + dy * dy)
-	if d > r then
-		return ccx + dx / d * r, ccy + dy / d * r
+	overdraw = overdraw / math.abs(scale)
+	local start = overdraw / 2
+	if bit.band(alignment, near) ~= 0 then
+		start = 0
+	elseif bit.band(alignment, far) ~= 0 then
+		start = overdraw
 	end
-	return sx, sy
+	local finish = overdraw - start
+	if scale < 0 then
+		start, finish = finish, start
+	end
+	return math.floor(start + 0.5), math.floor(finish + 0.5)
+end
+
+local function cursor_to_canvas(item, sx, sy, width, height, crop)
+	if fake_draw == nil then
+		fake_draw = obs.matrix4()
+	end
+	obs.obs_sceneitem_get_draw_transform(item, fake_draw)
+	local right, down, origin = fake_draw.x, fake_draw.y, fake_draw.t
+	local x, y = sx - crop.left, sy - crop.top
+	local w, h = width - crop.left - crop.right, height - crop.top - crop.bottom
+	if obs.obs_sceneitem_get_bounds_crop ~= nil and obs.obs_sceneitem_get_bounds_crop(item) then
+		local mode = obs.obs_sceneitem_get_bounds_type(item)
+		if mode == obs.OBS_BOUNDS_SCALE_OUTER or mode == obs.OBS_BOUNDS_SCALE_TO_WIDTH
+			or mode == obs.OBS_BOUNDS_SCALE_TO_HEIGHT then
+			local bounds = read_struct(obs.obs_sceneitem_get_bounds, item, obs.vec2)
+			local scale = get_item_scale(item)
+			if bounds == nil or scale == nil then
+				return nil, nil
+			end
+			local align = obs.obs_sceneitem_get_bounds_alignment(item)
+			local scale_x = math.sqrt(right.x * right.x + right.y * right.y)
+			local scale_y = math.sqrt(down.x * down.x + down.y * down.y)
+			local left, right_crop = cursor_bounds_crop(w, scale.x < 0 and -scale_x or scale_x, bounds.x, align, 1, 2)
+			local top, bottom = cursor_bounds_crop(h, scale.y < 0 and -scale_y or scale_y, bounds.y, align, 4, 8)
+			x, y = x - left, y - top
+			w, h = w - left - right_crop, h - top - bottom
+		end
+	end
+	if x < 0 or y < 0 or x >= w or y >= h then
+		return nil, nil
+	end
+	local cx = origin.x + right.x * x + down.x * y
+	local cy = origin.y + right.y * x + down.y * y
+	if math.abs(cx) < math.huge and math.abs(cy) < math.huge then
+		return cx, cy
+	end
+	return nil, nil
 end
 
 -- 每帧更新虚拟光标（on_tick 调用）
 local function update_fake_cursor()
-	if fake_cursor ==0 then
+	if fake_cursor == 0 or user32 == nil then
 		return
 	end
 
@@ -1848,7 +1770,7 @@ local function update_fake_cursor()
 	end
 	fake_last_ms = now
 
-	-- 1) 真光标状态：显隐 + 形态 + 屏幕位置
+	-- 1) 真光标状态：显隐与屏幕位置
 	local ci = ffi.new("OBS_ZOOM_I_CURSORINFO")
 	ci.cbSize = ffi.sizeof("OBS_ZOOM_I_CURSORINFO")
 	local okc = user32.GetCursorInfo(ci) ~=0
@@ -1911,57 +1833,32 @@ local function update_fake_cursor()
 		return
 	end
 
-	local mp = get_item_pos(mitem)
-	local ms = get_item_scale(mitem)
 	local mc = get_item_crop(mitem)
-	if mp == nil or ms == nil or mc == nil then
-		fake_cursor_set_shown(false)
-		return
-	end
-
-	-- 4) 真光标屏幕坐标 → 源坐标
-	local sx = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
-	local sy = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
-
-	-- 多显示器：光标不在被捕获的显示器内 → 录制里本来就没有它
 	local msrc = obs.obs_sceneitem_get_source(mitem)
 	local bw = obs.obs_source_get_width(msrc)
 	local bh = obs.obs_source_get_height(msrc)
-	if bw >0 and bh >0 and (sx <0 or sy <0 or sx > bw or sy > bh) then
-		fake_cursor_set_shown(false)
+	if not obs.obs_sceneitem_visible(mitem) or mc == nil or bw <= 0 or bh <= 0 then
+		fake_cursor_set_shown(false, fitem)
 		return
 	end
 
-	-- 5) 死区钳制（仅放大中；圆心 = 当前可视区域中心，与线框圆环一致）。
-	--    视图被压在屏幕边缘（相机无法再跟随）时不钳制，改用真实光标位置，
-	--    否则光标会永远卡在圆边上出不来。
-	--    out_vw>0 守卫：首帧 out_* 还是初始值，避免死区圆心错在 (0,0)
-	if state ~= STATE_NONE and deadzone >0 and out_vw >0 then
-		local ccx = out_ix + out_vw /2
-		local ccy = out_iy + out_vh /2
-		sx, sy = fake_cursor_clamp(sx, sy, ccx, ccy, deadzone, out_clamped)
+	-- 4) 屏幕坐标 → 源坐标 → 画布坐标，画面裁剪掉的位置不画光标
+	local sx = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
+	local sy = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
+	local cx, cy = cursor_to_canvas(mitem, sx, sy, bw, bh, mc)
+	if cx == nil then
+		fake_cursor_set_shown(false, fitem)
+		return
 	end
 
-	-- 6) 平滑收敛（放大中用 follow_smooth；平时直接到位）
-	if state ~= STATE_NONE and follow_smooth >0 then
-		if fake_sx == nil then
-			fake_sx, fake_sy = sx, sy
-		end
-		local a =1 - math.exp(-dt / follow_smooth)
-		fake_sx = fake_sx + (sx - fake_sx) * a
-		fake_sy = fake_sy + (sy - fake_sy) * a
-	else
-		fake_sx, fake_sy = sx, sy
-	end
-
-	-- 7) 点击检测（左/右键按下沿）→ 启动 Q 弹跳动
+	-- 5) 点击检测（左/右键按下沿）→ 围绕热点缩放
 	local btn = user32.GetAsyncKeyState(1) <0 or user32.GetAsyncKeyState(2) <0
 	if btn and not fake_btn_last then
 		fake_bounce_t =0
 	end
 	fake_btn_last = btn
 
-	local s, hop =1,0
+	local s = 1
 	if fake_bounce_t >=0 then
 		fake_bounce_t = fake_bounce_t + dt
 		local p = fake_bounce_t /260
@@ -1969,28 +1866,18 @@ local function update_fake_cursor()
 			fake_bounce_t = -1
 		else
 			s = bounce_scale(p)
-			hop = bounce_hop(p)
 		end
 	end
-
-	-- 8) 源坐标 → 画布坐标：canvas = pos − 锚点偏移 + (src − crop) × 渲染真实缩放
-	--    bounds≠无 或 对齐≠左上时 OBS 渲染会重算缩放/锚点 → 按源码复刻取真实值
-	local esx, esy, eox, eoy = get_item_render_transform(mitem)
-	if esx == nil then
-		esx, esy, eox, eoy = ms.x, ms.y, 0, 0     -- 读取失败回退原值
-	end
-	local cx = mp.x - eox + (fake_sx - mc.left) * esx
-	local cy = mp.y - eoy + (fake_sy - mc.top) * esy
 
 	if fake_pos_v == nil then
 		fake_pos_v = obs.vec2()
 		fake_scale_v = obs.vec2()
 	end
-	-- 大小自定义（%）× 弹跳缩放；热点与跳动同步缩放
+	-- 大小自定义（%）× 点击缩放，热点始终留在画布上的目标位置
 	local sz = fake_cursor_size /100
 	local sc = s * sz
 	fake_pos_v.x = cx - fake_hot_x * sc
-	fake_pos_v.y = cy - fake_hot_y * sc + hop * fake_h * sz
+	fake_pos_v.y = cy - fake_hot_y * sc
 	fake_scale_v.x = sc
 	fake_scale_v.y = sc
 	obs.obs_sceneitem_set_pos(fitem, fake_pos_v)
@@ -2005,18 +1892,14 @@ local function update_fake_cursor()
 		fake_diag_done = true
 		local gx, gy = get_mouse_screen()
 		local back = get_item_pos(fitem)
-		local rsx = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
-		local rsy = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
 		log(string.format(
-			"光标管线: info_pt=(%d,%d) cursorpos=(%s,%s) 源坐标=(%.1f,%.1f) 平滑后=(%.1f,%.1f) 设定=(%.1f,%.1f) 读回=(%.1f,%.1f) | deadzone=%d smooth=%d size=%d%% clamped=%s zc=%.2f",
+			"光标管线: info_pt=(%d,%d) cursorpos=(%s,%s) 源坐标=(%.1f,%.1f) 画布热点=(%.1f,%.1f) 设定=(%.1f,%.1f) 读回=(%.1f,%.1f) | size=%d%% zc=%.2f",
 			tonumber(ci.ptScreenPos.x), tonumber(ci.ptScreenPos.y),
 			gx ~= nil and tostring(gx) or "?", gy ~= nil and tostring(gy) or "?",
-			rsx, rsy,
-			fake_sx or -1, fake_sy or -1,
+			sx, sy, cx, cy,
 			fake_pos_v.x, fake_pos_v.y,
 			back and back.x or -1, back and back.y or -1,
-			deadzone, follow_smooth, fake_cursor_size,
-			tostring(out_clamped), zc))
+			fake_cursor_size, zc))
 	end
 end
 
@@ -2040,7 +1923,6 @@ local function fake_cursor_cleanup()
 		obs.obs_source_release(fake_src)
 		fake_src = nil
 	end
-	fake_shown = false
 end
 
 on_tick = function()
@@ -2048,14 +1930,11 @@ on_tick = function()
 	sync_indicator()
 	sync_wire()
 
-	-- 虚拟光标（仅放大期间=放大中；全程=常驻）
-	if fake_cursor ~=0 and (fake_cursor ==2 or state ~= STATE_NONE) then
-		update_fake_cursor()
-	end
-
 	if state == STATE_NONE then
 		-- 放大已结束：悬浮窗口销毁完、且非全程虚拟光标时停表
-		if ind_hwnd == nil and wire_hwnd == nil and fake_cursor ~=2 then
+		if fake_cursor == 2 then
+			update_fake_cursor()
+		elseif ind_hwnd == nil and wire_hwnd == nil then
 			stop_timer()
 		end
 		return
@@ -2084,6 +1963,9 @@ on_tick = function()
 		if p >= 1 then
 			if state == STATE_OUT then
 				finish_zoom()
+				if fake_cursor == 2 then
+					update_fake_cursor()
+				end
 				return
 			end
 			state = STATE_ON
@@ -2121,6 +2003,9 @@ on_tick = function()
 		finish_zoom()
 	else
 		update_wire()      -- 用本帧的可视区域更新放大线框
+		if fake_cursor ~= 0 then
+			update_fake_cursor()  -- 用本帧更新后的裁剪和绘制矩阵定位光标
+		end
 	end
 end
 
@@ -2269,7 +2154,6 @@ local function request_zoom_in()
 	cur_ox, cur_oy = mon_x, mon_y
 	cur_fdx, cur_fdy = filter_dx, filter_dy
 	cur_target_name = eff_name
-	fake_sx, fake_sy = nil, nil     -- 平滑状态复位，避免从上次位置滑过来
 	fake_diag_done = false          -- 重新打一次光标管线诊断
 
 	zc        = 1
@@ -2313,9 +2197,8 @@ local function request_zoom_in()
 			bv and string.format("%.0f", bv.x) or "?",
 			bv and string.format("%.0f", bv.y) or "?")
 	end
-	log(string.format("变换诊断2: 源尺寸=%dx%d base=%dx%d %s",
-		obs.obs_source_get_width(src), obs.obs_source_get_height(src),
-		obs.obs_source_get_base_width(src), obs.obs_source_get_base_height(src), dbounds))
+	log(string.format("变换诊断2: 源尺寸=%dx%d %s",
+		obs.obs_source_get_width(src), obs.obs_source_get_height(src), dbounds))
 
 	-- 变换诊断3：画布/场景尺寸（源尺寸×scale = 显示尺寸，与画布对照可判断 scale=1.333 的来源）
 	local cw, ch = -1, -1
@@ -2520,7 +2403,7 @@ function script_properties()
 	obs.obs_property_list_add_int(fc, "全程", 2)
 	if obs.obs_property_set_long_description ~= nil then
 		obs.obs_property_set_long_description(fc,
-			"关闭显示器捕获的真光标，改用脚本生成的虚拟光标：固定使用默认箭头形态（一次导出、之后不再重载，无换图闪烁），位置实时跟随真实位置（放大时经平滑与死区收敛），点击时有 Q 弹跳动效果。“全程”模式需要常驻运行。")
+			"关闭显示器捕获的真光标，改用脚本生成的默认箭头。箭头尖端对准真实热点，跟随平滑和死区只影响画面，点击时箭头围绕热点缩放。“全程”模式需要常驻运行。")
 	end
 
 	local fcs = obs.obs_properties_add_int_slider(props, "fake_cursor_size",
