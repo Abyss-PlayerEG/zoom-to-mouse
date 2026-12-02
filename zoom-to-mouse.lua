@@ -289,6 +289,8 @@ deadzone     = 100           -- 相机死区半径（物理像素，0=关闭）
 -- 虚拟光标：0=关闭 1=仅放大期间 2=全程（真光标不进录制，由脚本虚拟光标替代）
 fake_cursor  = 0
 fake_cursor_size = 100          -- 虚拟光标大小（%，相对原始光标）
+fake_cursor_smooth = true       -- 虚拟光标平滑跟随（main 手感：死区钳制 + 缓动 + 点击跳动）
+                                -- 关闭 = dev 手感：光标每帧精确钉在真实位置
 
 -- ------------------------------------------------------------
 -- 运行状态
@@ -359,6 +361,8 @@ local fake_name = "虚拟光标（脚本托管）"  -- 固定名（也是场景�
 local fake_src = nil           -- 脚本托管的图像源
 local fake_last_file = nil     -- 导出的 TGA 路径（UTF-8，给图像源用）
 local fake_hot_x, fake_hot_y = 0, 0
+local fake_h = 32               -- 导出光标图像高度（点击跳动位移用）
+local fake_sx, fake_sy = nil, nil  -- 平滑中的光标位置（源坐标，“平滑跟随”开启时用）
 local fake_last_ms = nil
 local fake_bounce_t = -1       -- >=0 表示点击弹跳进行中
 local fake_btn_last = false
@@ -377,6 +381,7 @@ local fake_cursor_capture_restore_all
 local fake_cursor_set_shown
 -- apply() 每帧写入的可视区域（源坐标），线框据此换算成屏幕位置
 local out_ix, out_iy, out_vw, out_vh = 0, 0, 0, 0
+local out_clamped = false       -- 本帧视图是否被压在屏幕边缘（相机无法再跟随）
 
 local on_tick  -- 前置声明，后面再赋值
 
@@ -777,6 +782,7 @@ local function apply()
 
 	local ix = math.floor(center.x - vis_w / 2 + 0.5)
 	local iy = math.floor(center.y - vis_h / 2 + 0.5)
+	local ux, uy = ix, iy
 
 	-- 不超出原始可见区域（这样不会露出被裁掉的内容）
 	local max_ix = vis_x0 + vis_w0 - vis_w
@@ -785,6 +791,9 @@ local function apply()
 	if max_iy < vis_y0 then max_iy = vis_y0 end
 	ix = clamp(vis_x0, max_ix, ix)
 	iy = clamp(vis_y0, max_iy, iy)
+
+	-- 视图是否被压在屏幕边缘（相机想跟但被边界挡住）
+	out_clamped = (ix ~= ux) or (iy ~= uy)
 
 	-- 记录本帧可视区域（供放大范围线框换算屏幕位置）
 	out_ix, out_iy, out_vw, out_vh = ix, iy, vis_w, vis_h
@@ -1621,6 +1630,7 @@ local function fake_cursor_export_inner(icon)
 
 	fake_hot_x = tonumber(icon.xHotspot) or 0
 	fake_hot_y = tonumber(icon.yHotspot) or 0
+	fake_h = h                    -- 记录图像高度（点击跳动位移用）
 	fake_last_file = path_u8
 	return true
 end
@@ -1650,6 +1660,11 @@ local function bounce_scale(p)
 	else
 		return 1.18 + (1.0 -1.18) * ease((p -0.6) /0.4,3)            -- 回落
 	end
+end
+
+-- 点击时的“跳起”位移（乘在光标高度上；“平滑跟随”关闭时不跳）
+local function bounce_hop(p)
+	return -0.22 * math.sin(math.pi * math.min(p /0.7,1))
 end
 
 -- 查找虚拟光标场景项（优先记录的场景，兜底当前场景）
@@ -1754,6 +1769,21 @@ local function cursor_to_canvas(item, sx, sy, width, height, crop)
 	return nil, nil
 end
 
+-- 虚拟光标死区钳制（“平滑跟随”开启时用，与相机死区是同一个圆）：
+-- 视图被压在屏幕边缘（相机无法再跟随）→ 直接用真实光标位置，
+-- 否则光标会永远卡在圆边上出不来
+local function fake_cursor_clamp(sx, sy, ccx, ccy, r, view_clamped)
+	if view_clamped or r <= 0 then
+		return sx, sy
+	end
+	local dx, dy = sx - ccx, sy - ccy
+	local d = math.sqrt(dx * dx + dy * dy)
+	if d > r then
+		return ccx + dx / d * r, ccy + dy / d * r
+	end
+	return sx, sy
+end
+
 -- 每帧更新虚拟光标（on_tick 调用）
 local function update_fake_cursor()
 	if fake_cursor == 0 or user32 == nil then
@@ -1842,9 +1872,34 @@ local function update_fake_cursor()
 		return
 	end
 
-	-- 4) 屏幕坐标 → 源坐标 → 画布坐标，画面裁剪掉的位置不画光标
-	local sx = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
-	local sy = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
+	-- 4) 屏幕坐标 → 源坐标
+	local sx0 = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
+	local sy0 = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
+	local sx, sy = sx0, sy0
+
+	-- 4.5) 手感层（“平滑跟随”开关，开 = main 手感）：死区钳制 → 平滑收敛。
+	--    关闭时不做任何处理：光标每帧精确钉在真实位置（dev 手感）
+	if fake_cursor_smooth then
+		if state ~= STATE_NONE and deadzone >0 and out_vw >0 then
+			sx, sy = fake_cursor_clamp(sx, sy,
+				out_ix + out_vw /2, out_iy + out_vh /2, deadzone, out_clamped)
+		end
+		if state ~= STATE_NONE and follow_smooth >0 then
+			if fake_sx == nil then
+				fake_sx, fake_sy = sx, sy
+			end
+			local a =1 - math.exp(-dt / follow_smooth)
+			fake_sx = fake_sx + (sx - fake_sx) * a
+			fake_sy = fake_sy + (sy - fake_sy) * a
+			sx, sy = fake_sx, fake_sy
+		else
+			fake_sx, fake_sy = sx, sy
+		end
+	else
+		fake_sx, fake_sy = nil, nil
+	end
+
+	-- 源坐标 → 画布坐标（OBS 绘制矩阵），画面裁剪掉的位置不画光标
 	local cx, cy = cursor_to_canvas(mitem, sx, sy, bw, bh, mc)
 	if cx == nil then
 		fake_cursor_set_shown(false, fitem)
@@ -1858,7 +1913,7 @@ local function update_fake_cursor()
 	end
 	fake_btn_last = btn
 
-	local s = 1
+	local s, hop =1,0
 	if fake_bounce_t >=0 then
 		fake_bounce_t = fake_bounce_t + dt
 		local p = fake_bounce_t /260
@@ -1866,6 +1921,9 @@ local function update_fake_cursor()
 			fake_bounce_t = -1
 		else
 			s = bounce_scale(p)
+			if fake_cursor_smooth then
+				hop = bounce_hop(p)   -- 跳起位移（“平滑跟随”关闭时只缩放不跳）
+			end
 		end
 	end
 
@@ -1873,11 +1931,11 @@ local function update_fake_cursor()
 		fake_pos_v = obs.vec2()
 		fake_scale_v = obs.vec2()
 	end
-	-- 大小自定义（%）× 点击缩放，热点始终留在画布上的目标位置
+	-- 大小自定义（%）× 点击缩放；开启跳动时热点在跳动中仍对准目标
 	local sz = fake_cursor_size /100
 	local sc = s * sz
 	fake_pos_v.x = cx - fake_hot_x * sc
-	fake_pos_v.y = cy - fake_hot_y * sc
+	fake_pos_v.y = cy - fake_hot_y * sc + hop * fake_h * sz
 	fake_scale_v.x = sc
 	fake_scale_v.y = sc
 	obs.obs_sceneitem_set_pos(fitem, fake_pos_v)
@@ -1893,12 +1951,13 @@ local function update_fake_cursor()
 		local gx, gy = get_mouse_screen()
 		local back = get_item_pos(fitem)
 		log(string.format(
-			"光标管线: info_pt=(%d,%d) cursorpos=(%s,%s) 源坐标=(%.1f,%.1f) 画布热点=(%.1f,%.1f) 设定=(%.1f,%.1f) 读回=(%.1f,%.1f) | size=%d%% zc=%.2f",
+			"光标管线: info_pt=(%d,%d) cursorpos=(%s,%s) 源坐标=(%.1f,%.1f) 手感后=(%.1f,%.1f) 画布热点=(%.1f,%.1f) 设定=(%.1f,%.1f) 读回=(%.1f,%.1f) | smooth=%s clamped=%s size=%d%% zc=%.2f",
 			tonumber(ci.ptScreenPos.x), tonumber(ci.ptScreenPos.y),
 			gx ~= nil and tostring(gx) or "?", gy ~= nil and tostring(gy) or "?",
-			sx, sy, cx, cy,
+			sx0, sy0, sx, sy, cx, cy,
 			fake_pos_v.x, fake_pos_v.y,
 			back and back.x or -1, back and back.y or -1,
+			tostring(fake_cursor_smooth), tostring(out_clamped),
 			fake_cursor_size, zc))
 	end
 end
@@ -2154,6 +2213,7 @@ local function request_zoom_in()
 	cur_ox, cur_oy = mon_x, mon_y
 	cur_fdx, cur_fdy = filter_dx, filter_dy
 	cur_target_name = eff_name
+	fake_sx, fake_sy = nil, nil     -- 平滑状态复位，避免从上次位置滑过来
 	fake_diag_done = false          -- 重新打一次光标管线诊断
 
 	zc        = 1
@@ -2403,17 +2463,29 @@ function script_properties()
 	obs.obs_property_list_add_int(fc, "全程", 2)
 	if obs.obs_property_set_long_description ~= nil then
 		obs.obs_property_set_long_description(fc,
-			"关闭显示器捕获的真光标，改用脚本生成的默认箭头。箭头尖端对准真实热点，跟随平滑和死区只影响画面，点击时箭头围绕热点缩放。“全程”模式需要常驻运行。")
+			"关闭显示器捕获的真光标，改用脚本生成的默认箭头。箭头尖端对准真实热点；「平滑跟随」开启时放大中光标平滑收敛并受死区约束（main 手感），关闭时每帧精确钉在真实位置。点击时箭头围绕热点缩放。“全程”模式需要常驻运行。")
 	end
 
 	local fcs = obs.obs_properties_add_int_slider(props, "fake_cursor_size",
 		"虚拟光标大小（%，相对原始光标）", 25, 400, 5)
-	-- 仅在虚拟光标开启时显示大小设置
+	local fcsm = obs.obs_properties_add_bool(props, "fake_cursor_smooth",
+		"平滑跟随（main 手感：死区钳制 + 缓动 + 点击跳动）")
+	if obs.obs_property_set_long_description ~= nil then
+		obs.obs_property_set_long_description(fcsm,
+			"开：放大时光标平滑收敛、受死区圆约束，点击有跳动效果（柔和手感）；关：光标每帧精确钉在真实鼠标位置（零延迟）。只影响虚拟光标，不影响画面相机。")
+	end
+	-- 仅在虚拟光标开启时显示大小/手感设置
 	obs.obs_property_set_visible(fcs, fake_cursor ~= 0)
+	obs.obs_property_set_visible(fcsm, fake_cursor ~= 0)
 	obs.obs_property_set_modified_callback(fc, function(p, pr, st)
+		local on = obs.obs_data_get_int(st, "fake_cursor") ~= 0
 		local q = obs.obs_properties_get(p, "fake_cursor_size")
 		if q ~= nil then
-			obs.obs_property_set_visible(q, obs.obs_data_get_int(st, "fake_cursor") ~= 0)
+			obs.obs_property_set_visible(q, on)
+		end
+		local q2 = obs.obs_properties_get(p, "fake_cursor_smooth")
+		if q2 ~= nil then
+			obs.obs_property_set_visible(q2, on)
 		end
 		return true
 	end)
@@ -2485,6 +2557,7 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "deadzone", 100)
 	obs.obs_data_set_default_int(settings, "fake_cursor", 0)
 	obs.obs_data_set_default_int(settings, "fake_cursor_size", 100)
+	obs.obs_data_set_default_bool(settings, "fake_cursor_smooth", true)
 	obs.obs_data_set_default_int(settings, "scale_filter_mode", 0)
 	obs.obs_data_set_default_int(settings, "origin_x", 0)
 	obs.obs_data_set_default_int(settings, "origin_y", 0)
@@ -2532,6 +2605,7 @@ function script_update(settings)
 	elseif fake_cursor_size > 400 then
 		fake_cursor_size = 400
 	end
+	fake_cursor_smooth = obs.obs_data_get_bool(settings, "fake_cursor_smooth")
 	only_recording    = obs.obs_data_get_bool(settings, "only_recording")
 	advanced_mode     = obs.obs_data_get_bool(settings, "advanced_mode")
 	origin_mode       = obs.obs_data_get_int(settings, "origin_mode")
