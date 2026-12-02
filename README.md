@@ -2,8 +2,8 @@
 
 一个 **OBS Studio Lua 脚本**：按下快捷键把画面放大到鼠标所在位置，并持续跟随鼠标移动。适合录屏 / 直播时强调某个操作区域，比如演示软件操作、圈重点。
 
-- 作者：**PlayerEG**
-- Bilibili：https://space.bilibili.com/520500365
+- 作者：**PlayerEG**、**墨辰汐呀_**
+- Bilibili：https://space.bilibili.com/520500365 （PlayerEG）、https://space.bilibili.com/297515918 （墨辰汐呀_）
 - GitHub：https://github.com/Abyss-PlayerEG
 
 ---
@@ -157,3 +157,7 @@ zoom-to-mouse/
 
 - Bilibili：https://space.bilibili.com/520500365
 - GitHub：https://github.com/Abyss-PlayerEG
+
+**墨辰汐呀_**
+
+- Bilibili：https://space.bilibili.com/297515918

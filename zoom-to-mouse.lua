@@ -2382,8 +2382,9 @@ function script_description()
 		"按快捷键把画面放大到鼠标位置并持续跟随移动，适合录屏时强调某个操作区域。",
 		"详细使用方法与配置说明见 GitHub 仓库的 README。",
 		"",
-		"作者：PlayerEG",
-		'Bilibili：<a href="https://space.bilibili.com/520500365">https://space.bilibili.com/520500365</a>',
+		"作者：PlayerEG、墨辰汐呀_",
+		'Bilibili（PlayerEG）：<a href="https://space.bilibili.com/520500365">https://space.bilibili.com/520500365</a>',
+		'Bilibili（墨辰汐呀_）：<a href="https://space.bilibili.com/297515918">https://space.bilibili.com/297515918</a>',
 		'GitHub：<a href="https://github.com/Abyss-PlayerEG/zoom-to-mouse">https://github.com/Abyss-PlayerEG/zoom-to-mouse</a>',
 	}
 	return table.concat(lines, "<br>")
