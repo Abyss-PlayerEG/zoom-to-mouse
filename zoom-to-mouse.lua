@@ -373,6 +373,7 @@ local fake_pos_v = nil         -- 复用 vec2（位置）
 local fake_scale_v = nil       -- 复用 vec2（缩放）
 local fake_scene_name = nil    -- 虚拟光标项所在的场景名（用于跨场景隐藏）
 local fake_origin_retry_ms = nil -- 目标源解析自愈重试计时
+local fake_diag_done = false   -- 光标管线一次性诊断是否已打印
 -- 前置声明（finish_zoom 在定义之前就会用到；实现见下方“虚拟光标”区）
 local fake_cursor_capture_restore_all
 local fake_cursor_set_shown
@@ -1887,6 +1888,28 @@ local function update_fake_cursor()
 	obs.obs_sceneitem_set_pos(fitem, fake_pos_v)
 	obs.obs_sceneitem_set_scale(fitem, fake_scale_v)
 	fake_cursor_set_shown(true, fitem)
+
+	-- 光标管线一次性诊断（每次放大首帧打一次）：逐环对比，定位偏差出在哪一环
+	--   info_pt vs GetCursorPos 不一致 → 系统坐标层问题
+	--   源坐标不对 → 原点/滤镜偏移问题
+	--   设定 vs 读回差 >1 → 场景项坐标往返（SWIG 绑定/坐标模式）问题
+	if not fake_diag_done then
+		fake_diag_done = true
+		local gx, gy = get_mouse_screen()
+		local back = get_item_pos(fitem)
+		local rsx = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
+		local rsy = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
+		log(string.format(
+			"光标管线: info_pt=(%d,%d) cursorpos=(%s,%s) 源坐标=(%.1f,%.1f) 平滑后=(%.1f,%.1f) 设定=(%.1f,%.1f) 读回=(%.1f,%.1f) | deadzone=%d smooth=%d size=%d%% clamped=%s zc=%.2f",
+			tonumber(ci.ptScreenPos.x), tonumber(ci.ptScreenPos.y),
+			gx ~= nil and tostring(gx) or "?", gy ~= nil and tostring(gy) or "?",
+			rsx, rsy,
+			fake_sx or -1, fake_sy or -1,
+			fake_pos_v.x, fake_pos_v.y,
+			back and back.x or -1, back and back.y or -1,
+			deadzone, follow_smooth, fake_cursor_size,
+			tostring(out_clamped), zc))
+	end
 end
 
 -- 彻底清理：恢复真光标、移除所有场景里的虚拟光标项、释放托管源
@@ -2139,6 +2162,7 @@ local function request_zoom_in()
 	cur_fdx, cur_fdy = filter_dx, filter_dy
 	cur_target_name = eff_name
 	fake_sx, fake_sy = nil, nil     -- 平滑状态复位，避免从上次位置滑过来
+	fake_diag_done = false          -- 重新打一次光标管线诊断
 
 	zc        = 1
 	anim_from = 1
@@ -2168,6 +2192,39 @@ local function request_zoom_in()
 		dc and dc.left or -1, dc and dc.top or -1, dc and dc.right or -1, dc and dc.bottom or -1,
 		mon_x, mon_y, filter_dx, filter_dy,
 		tostring(dalign), drot))
+
+	-- 变换诊断2：源尺寸 + bounds（bounds≠无 会让 OBS 重算 scale，是光标偏移的头号嫌疑）
+	local dbounds = "n/a"
+	if obs.obs_sceneitem_get_bounds_type ~= nil then
+		local bt = obs.obs_sceneitem_get_bounds_type(item)
+		local bv = nil
+		if obs.obs_sceneitem_get_bounds ~= nil then
+			bv = read_struct(obs.obs_sceneitem_get_bounds, item, obs.vec2)
+		end
+		dbounds = string.format("bounds_type=%s bounds=(%s,%s)", tostring(bt),
+			bv and string.format("%.0f", bv.x) or "?",
+			bv and string.format("%.0f", bv.y) or "?")
+	end
+	log(string.format("变换诊断2: 源尺寸=%dx%d %s",
+		obs.obs_source_get_width(src), obs.obs_source_get_height(src), dbounds))
+
+	-- 变换诊断3：画布/场景尺寸（源尺寸×scale = 显示尺寸，与画布对照可判断 scale=1.333 的来源）
+	local cw, ch = -1, -1
+	pcall(function()
+		if obs.obs_video_info ~= nil and obs.obs_get_video_info ~= nil then
+			local vi = obs.obs_video_info()
+			if vi ~= nil and obs.obs_get_video_info(vi) then
+				cw = tonumber(vi.base_width) or -1
+				ch = tonumber(vi.base_height) or -1
+			end
+		end
+	end)
+	local sw, sh = -1, -1
+	if obs.obs_scene_get_width ~= nil and scene ~= nil then
+		sw = obs.obs_scene_get_width(scene) or -1
+		sh = obs.obs_scene_get_height(scene) or -1
+	end
+	log(string.format("变换诊断3: 画布=%dx%d 场景=%dx%d", cw, ch, sw, sh))
 end
 
 local function request_zoom_out()
@@ -2527,6 +2584,16 @@ function script_load(settings)
 	if not ffi_ok then
 		warn("无法加载 ffi，取不到鼠标坐标（OBS 需要使用 LuaJIT）")
 	end
+
+	-- 诊断：OBS 版本（排查两台机器版本差异 / SWIG 绑定行为差异）
+	local ver = "unknown"
+	if obs.obs_get_version_string ~= nil then
+		local okv, vv = pcall(obs.obs_get_version_string)
+		if okv and vv ~= nil then
+			ver = tostring(vv)
+		end
+	end
+	log("OBS 版本: " .. ver)
 
 	hotkey_id = obs.obs_hotkey_register_frontend("zoom_to_mouse.trigger", "放大追踪鼠标", on_hotkey)
 	local arr = obs.obs_data_get_array(settings, "zoom_to_mouse.trigger")
