@@ -4,7 +4,7 @@
 
 - 作者：**PlayerEG**、**墨辰汐呀_**
 - Bilibili：https://space.bilibili.com/520500365 （PlayerEG）、https://space.bilibili.com/297515918 （墨辰汐呀_）
-- GitHub：https://github.com/Abyss-PlayerEG
+- GitHub：https://github.com/Abyss-PlayerEG/zoom-to-mouse
 
 ---
 
