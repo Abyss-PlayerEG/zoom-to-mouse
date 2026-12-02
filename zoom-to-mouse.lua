@@ -2148,6 +2148,26 @@ local function request_zoom_in()
 	start_timer()
 
 	log(string.format("开始放大 %.1f 倍（源：%s）", anim_to, eff_name))
+
+	-- 变换诊断（排查虚拟光标偏移：把公式依赖的输入全打出来）
+	local dp = get_item_pos(item)
+	local ds = get_item_scale(item)
+	local dc = get_item_crop(item)
+	local dalign = -1
+	if obs.obs_sceneitem_get_alignment ~= nil then
+		dalign = obs.obs_sceneitem_get_alignment(item) or -1
+	end
+	local drot = 0
+	if obs.obs_sceneitem_get_rot ~= nil then
+		drot = obs.obs_sceneitem_get_rot(item) or 0
+	end
+	log(string.format(
+		"变换诊断: pos=(%.1f,%.1f) scale=(%.3f,%.3f) crop=(%d,%d,%d,%d) origin=(%d,%d) filter_off=(%d,%d) align=%s rot=%.2f",
+		dp and dp.x or -9999, dp and dp.y or -9999,
+		ds and ds.x or -9999, ds and ds.y or -9999,
+		dc and dc.left or -1, dc and dc.top or -1, dc and dc.right or -1, dc and dc.bottom or -1,
+		mon_x, mon_y, filter_dx, filter_dy,
+		tostring(dalign), drot))
 end
 
 local function request_zoom_out()
