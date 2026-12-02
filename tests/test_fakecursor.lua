@@ -383,4 +383,82 @@ assert(math.abs(cursor_scale(0.7, 150) - 1.05) < 1e-9, "弹跳×大小应相乘"
 assert(cursor_scale(1.18, 50) > 0.5 and cursor_scale(1.18, 50) < 0.6, "50% 应减半")
 print("[5] 虚拟光标大小缩放 OK")
 
+-- ===== 测试6：bounds 渲染缩放复刻（与脚本 bounds_effective_scale 一致） =====
+local function bounds_effective_scale(cw, ch, sx, sy, bx, by, t)
+	if t == nil or t == 0 or bx <= 0 or by <= 0 then
+		return sx, sy
+	end
+	local width = math.abs(cw * sx)
+	local height = math.abs(ch * sy)
+	if t == 6 and (width > bx or height > by) then
+		t = 2
+	end
+	if t == 2 or t == 3 then
+		local use_width = (bx / by) < (width / height)
+		if t == 3 then use_width = not use_width end
+		local mul = use_width and (bx / width) or (by / height)
+		sx, sy = sx * mul, sy * mul
+	elseif t == 4 then
+		local mul = bx / width
+		sx, sy = sx * mul, sy * mul
+	elseif t == 5 then
+		local mul = by / height
+		sx, sy = sx * mul, sy * mul
+	elseif t == 1 then
+		sx = (sx < 0) and -(bx / cw) or (bx / cw)
+		sy = (sy < 0) and -(by / ch) or (by / ch)
+	end
+	return sx, sy
+end
+local function add_alignment_offset(ox, oy, align, cx, cy)
+	if bit.band(align, 8) ~= 0 then
+		ox = ox + cx
+	elseif bit.band(align, 4) == 0 then
+		ox = ox + math.floor(cx / 2)
+	end
+	if bit.band(align, 2) ~= 0 then
+		oy = oy + cy
+	elseif bit.band(align, 1) == 0 then
+		oy = oy + math.floor(cy / 2)
+	end
+	return ox, oy
+end
+
+-- 朋友的真实数据：源2560×1440、stored scale=1.333、bounds=(2560,1440)、type=2(SCALE_INNER)
+local rx, ry = bounds_effective_scale(2560, 1440, 1.3333, 1.3333, 2560, 1440, 2)
+assert(math.abs(rx - 1.0) < 1e-3 and math.abs(ry - 1.0) < 1e-3,
+	string.format("朋友场景渲染缩放应≈1.0，实为 %.4f,%.4f", rx, ry))
+-- type0（无 bounds）→ 原样
+local ax, ay = bounds_effective_scale(2560, 1440, 1.333, 1.333, 2560, 1440, 0)
+assert(ax == 1.333 and ay == 1.333, "type0 应原样")
+-- 1080p 源适配 1440p bounds（同宽高比）→ ×1.3333
+local bx2 = bounds_effective_scale(1920, 1080, 1.0, 1.0, 2560, 1440, 2)
+assert(math.abs(bx2 - 1.3333) < 1e-3, string.format("1080p→1440p 应≈1.3333，实为 %.4f", bx2))
+-- STRETCH / SCALE_TO_WIDTH
+local sx3, sy3 = bounds_effective_scale(2560, 1440, 1.0, 1.0, 1920, 1080, 1)
+assert(math.abs(sx3 - 0.75) < 1e-9 and math.abs(sy3 - 0.75) < 1e-9, "STRETCH 应为 0.75")
+local tx = bounds_effective_scale(2560, 1440, 1.0, 1.0, 1920, 1440, 4)
+assert(math.abs(tx - 0.75) < 1e-9, "TO_WIDTH 应为 0.75")
+print("[6] bounds 渲染缩放复刻 OK（朋友场景 1.333 → 1.0 ✓）")
+
+-- ===== 测试7：对齐锚点复刻 =====
+local o1x, o1y = add_alignment_offset(0, 0, 5, 2560, 1440)     -- 左上(TOP|LEFT)
+assert(o1x == 0 and o1y == 0, "左上对齐应无偏移")
+local o2x, o2y = add_alignment_offset(0, 0, 0, 2560, 1440)      -- 居中(CENTER=0)
+assert(o2x == 1280 and o2y == 720, "居中对齐应加一半")
+local o3x, o3y = add_alignment_offset(0, 0, 9, 2560, 1440)      -- 右|上 = 8|1
+assert(o3x == 2560 and o3y == 0, "右上对齐应加全宽、不加高")
+print("[7] 对齐锚点复刻 OK")
+
+-- ===== 测试8：端到端公式（用朋友日志数据验证根因与修复） =====
+-- 修复后: canvas = pos − origin + (src − crop) × 渲染缩放 = 6 − 0 + 2190 × 1.0 = 2196
+local fx = 6 - 0 + (2190 - 0) * rx
+local fy = 0 - 0 + (758 - 0) * ry
+assert(math.abs(fx - 2196) < 1 and math.abs(fy - 758) < 1,
+	string.format("修复后应≈(2196,758)，实为(%s,%s)", tostring(fx), tostring(fy)))
+-- 旧公式（错用 get_scale=1.3333）= 2926 —— 与朋友日志完全一致，根因坐实
+local wrong = 6 + 2190 * 1.3333
+assert(math.abs(wrong - 2926) < 1, "旧公式应复现朋友日志的 2926")
+print(string.format("[8] 端到端验证 OK：修复后 %.0f vs 旧公式 %.0f（=朋友日志值，根因坐实）", fx, wrong))
+
 print("ALL FAKE CURSOR TESTS PASSED")

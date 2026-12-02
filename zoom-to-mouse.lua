@@ -527,6 +527,108 @@ local function get_item_pos(item)
 	return nil
 end
 
+-- ---- 以下两个为纯函数（逻辑与 OBS obs-scene.c 一一对应，便于单测）----
+
+-- add_alignment 复刻（obs-scene.c）
+local function add_alignment_offset(ox, oy, align, cx, cy)
+	if bit.band(align, 8) ~= 0 then          -- OBS_ALIGN_RIGHT
+		ox = ox + cx
+	elseif bit.band(align, 4) == 0 then       -- 既非左也非右 → 水平居中
+		ox = ox + math.floor(cx / 2)
+	end
+	if bit.band(align, 2) ~= 0 then          -- OBS_ALIGN_BOTTOM
+		oy = oy + cy
+	elseif bit.band(align, 1) == 0 then       -- 既非上也非下 → 垂直居中
+		oy = oy + math.floor(cy / 2)
+	end
+	return ox, oy
+end
+
+-- calculate_bounds_data 的缩放部分复刻：场景项设置了 bounds 时，OBS 渲染会
+-- 用 bounds 重算缩放，get_scale 返回值 ≠ 渲染实际值 → 虚拟光标会按比例偏移
+local function bounds_effective_scale(cw, ch, sx, sy, bx, by, t)
+	if t == nil or t == 0 or bx <= 0 or by <= 0 then
+		return sx, sy
+	end
+	local width = math.abs(cw * sx)
+	local height = math.abs(ch * sy)
+	if t == 6 and (width > bx or height > by) then
+		t = 2                                     -- MAX_ONLY → SCALE_INNER
+	end
+	if t == 2 or t == 3 then                     -- SCALE_INNER / SCALE_OUTER
+		local use_width = (bx / by) < (width / height)
+		if t == 3 then use_width = not use_width end
+		local mul = use_width and (bx / width) or (by / height)
+		sx, sy = sx * mul, sy * mul
+	elseif t == 4 then                           -- SCALE_TO_WIDTH
+		local mul = bx / width
+		sx, sy = sx * mul, sy * mul
+	elseif t == 5 then                           -- SCALE_TO_HEIGHT
+		local mul = by / height
+		sx, sy = sx * mul, sy * mul
+	elseif t == 1 then                           -- STRETCH
+		sx = (sx < 0) and -(bx / cw) or (bx / cw)
+		sy = (sy < 0) and -(by / ch) or (by / ch)
+	end
+	return sx, sy
+end
+
+-- 获取场景项“渲染真实缩放 + 锚点偏移”：
+--   默认（bounds=无 且 对齐=左上）→ 直接返回 get_scale 与 (0,0)，与原公式完全一致
+--   否则按 OBS obs-scene.c 的 calculate_bounds_data / add_alignment 复刻
+-- 返回 nil 表示读取失败（调用方回退原值）
+local function get_item_render_transform(item)
+	local sc = get_item_scale(item)
+	local crop = get_item_crop(item)
+	if sc == nil or crop == nil then
+		return nil
+	end
+	local align = 0
+	if obs.obs_sceneitem_get_alignment ~= nil then
+		align = obs.obs_sceneitem_get_alignment(item) or 0
+	end
+	local btype = 0
+	if obs.obs_sceneitem_get_bounds_type ~= nil then
+		btype = obs.obs_sceneitem_get_bounds_type(item) or 0
+	end
+	if btype == 0 and align == 5 then            -- 默认路径（左上对齐、无边界）：零改动
+		return sc.x, sc.y, 0, 0
+	end
+
+	local src = obs.obs_sceneitem_get_source(item)
+	local w = obs.obs_source_get_width(src)
+	local h = obs.obs_source_get_height(src)
+	if w == 0 then w = obs.obs_source_get_base_width(src) end
+	if h == 0 then h = obs.obs_source_get_base_height(src) end
+	local cw = w - crop.left - crop.right
+	local ch = h - crop.top - crop.bottom
+	if cw <= 0 or ch <= 0 then
+		return sc.x, sc.y, 0, 0
+	end
+
+	local sx, sy = sc.x, sc.y
+	local ox, oy = 0, 0
+	local fw, fh = cw * math.abs(sx), ch * math.abs(sy)
+	if btype ~= 0 and obs.obs_sceneitem_get_bounds ~= nil then
+		local bounds = read_struct(obs.obs_sceneitem_get_bounds, item, obs.vec2)
+		if bounds ~= nil and bounds.x > 0 and bounds.y > 0 then
+			sx, sy = bounds_effective_scale(cw, ch, sx, sy, bounds.x, bounds.y, btype)
+			fw, fh = bounds.x, bounds.y           -- bounds 模式下显示尺寸 = bounds
+			-- bounds_align 对锚点的修正（C: add_alignment(origin, bounds_align, -width_diff, -height_diff)）
+			local wdiff = bounds.x - math.abs(cw * sx)
+			local hdiff = bounds.y - math.abs(ch * sy)
+			local balign = 0
+			if obs.obs_sceneitem_get_bounds_alignment ~= nil then
+				balign = obs.obs_sceneitem_get_bounds_alignment(item) or 0
+			end
+			ox, oy = add_alignment_offset(ox, oy, balign, -math.floor(wdiff), -math.floor(hdiff))
+		end
+	end
+	-- 项自身对齐对锚点的修正（draw_transform: translate(-origin) → 锚点 = pos − origin）
+	ox, oy = add_alignment_offset(ox, oy, align, math.floor(fw), math.floor(fh))
+	return sx, sy, ox, oy
+end
+
 -- 已有的裁剪滤镜会改变画面起点，这里算出偏移量
 local function get_filter_offset(src)
 	local dx, dy = 0, 0
@@ -1832,8 +1934,9 @@ local function update_fake_cursor()
 
 	-- 5) 死区钳制（仅放大中；圆心 = 当前可视区域中心，与线框圆环一致）。
 	--    视图被压在屏幕边缘（相机无法再跟随）时不钳制，改用真实光标位置，
-	--    否则光标会永远卡在圆边上出不来
-	if state ~= STATE_NONE and deadzone >0 then
+	--    否则光标会永远卡在圆边上出不来。
+	--    out_vw>0 守卫：首帧 out_* 还是初始值，避免死区圆心错在 (0,0)
+	if state ~= STATE_NONE and deadzone >0 and out_vw >0 then
 		local ccx = out_ix + out_vw /2
 		local ccy = out_iy + out_vh /2
 		sx, sy = fake_cursor_clamp(sx, sy, ccx, ccy, deadzone, out_clamped)
@@ -1870,9 +1973,14 @@ local function update_fake_cursor()
 		end
 	end
 
-	-- 8) 源坐标 → 画布坐标：canvas = pos + (src − crop) × scale
-	local cx = mp.x + (fake_sx - mc.left) * ms.x
-	local cy = mp.y + (fake_sy - mc.top) * ms.y
+	-- 8) 源坐标 → 画布坐标：canvas = pos − 锚点偏移 + (src − crop) × 渲染真实缩放
+	--    bounds≠无 或 对齐≠左上时 OBS 渲染会重算缩放/锚点 → 按源码复刻取真实值
+	local esx, esy, eox, eoy = get_item_render_transform(mitem)
+	if esx == nil then
+		esx, esy, eox, eoy = ms.x, ms.y, 0, 0     -- 读取失败回退原值
+	end
+	local cx = mp.x - eox + (fake_sx - mc.left) * esx
+	local cy = mp.y - eoy + (fake_sy - mc.top) * esy
 
 	if fake_pos_v == nil then
 		fake_pos_v = obs.vec2()
@@ -2205,8 +2313,9 @@ local function request_zoom_in()
 			bv and string.format("%.0f", bv.x) or "?",
 			bv and string.format("%.0f", bv.y) or "?")
 	end
-	log(string.format("变换诊断2: 源尺寸=%dx%d %s",
-		obs.obs_source_get_width(src), obs.obs_source_get_height(src), dbounds))
+	log(string.format("变换诊断2: 源尺寸=%dx%d base=%dx%d %s",
+		obs.obs_source_get_width(src), obs.obs_source_get_height(src),
+		obs.obs_source_get_base_width(src), obs.obs_source_get_base_height(src), dbounds))
 
 	-- 变换诊断3：画布/场景尺寸（源尺寸×scale = 显示尺寸，与画布对照可判断 scale=1.333 的来源）
 	local cw, ch = -1, -1
