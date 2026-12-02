@@ -203,6 +203,44 @@ if ffi_ok and user32 ~= nil and k32 ~= nil then
 			void *CreateRectRgn(int l, int t, int r, int b);
 			void *CreateEllipticRgn(int l, int t, int r, int b);
 			int CombineRgn(void *dst, void *src1, void *src2, int mode);
+
+			typedef struct {
+				unsigned int cbSize;
+				unsigned int flags;
+				void *hCursor;
+				struct { long x; long y; } ptScreenPos;
+			} OBS_ZOOM_I_CURSORINFO;
+			typedef struct {
+				unsigned int fIcon;
+				unsigned int xHotspot;
+				unsigned int yHotspot;
+				void *hbmMask;
+				void *hbmColor;
+			} OBS_ZOOM_I_ICONINFO;
+			typedef struct {
+				long bmType; long bmWidth; long bmHeight; long bmWidthBytes;
+				unsigned short bmPlanes; unsigned short bmBitsPixel;
+				void *bmBits;
+			} OBS_ZOOM_I_BITMAP;
+			typedef struct {
+				unsigned int biSize;
+				long biWidth; long biHeight;
+				unsigned short biPlanes; unsigned short biBitCount;
+				unsigned int biCompression; unsigned int biSizeImage;
+				long biXPelsPerMeter; long biYPelsPerMeter;
+				unsigned int biClrUsed; unsigned int biClrImportant;
+			} OBS_ZOOM_I_BMIH;
+			int GetCursorInfo(void *ci);
+			int GetIconInfo(void *hIcon, void *iconInfo);
+			short GetAsyncKeyState(int vKey);
+			int GetObjectW(void *obj, int cnt, void *buf);
+			int GetDIBits(void *dc, void *hbm, unsigned int start, unsigned int lines,
+				void *bits, void *info, unsigned int usage);
+			void *CreateFileW(const wchar_t *name, unsigned int access, unsigned int share,
+				void *sec, unsigned int disp, unsigned int flags, void *tmpl);
+			int WriteFile(void *h, const char *buf, unsigned int len, unsigned int *written, void *ovl);
+			int CloseHandle(void *h);
+			unsigned long GetTempPathW(unsigned long len, wchar_t *buf);
 		]])
 	end)
 
@@ -248,6 +286,9 @@ wire_enabled = false         -- 是否启用
 wire_color   = 0xFFFFFFFF   -- 边框颜色（OBS 颜色属性：0xAABBGGRR，R 在低字节）
 wire_circle  = true          -- 矩形线框内是否画死区圆环（需线框开启 + 死区>0）
 deadzone     = 100           -- 相机死区半径（物理像素，0=关闭）
+-- 虚拟光标：0=关闭 1=仅放大期间 2=全程（真光标不进录制，由脚本虚拟光标替代）
+fake_cursor  = 0
+fake_cursor_size = 100          -- 虚拟光标大小（%，相对原始光标）
 
 -- ------------------------------------------------------------
 -- 运行状态
@@ -312,8 +353,32 @@ local wire_shown   = false
 local wire_rc      = nil     -- 复用的矩形对象
 local wire_c_hwnd  = nil     -- 死区圆环窗口（独立窗口 + 环形区域）
 local wire_c_shown = false
+
+-- 虚拟光标运行状态
+local fake_name = "虚拟光标（脚本托管）"  -- 固定名（也是场景查找键）
+local fake_src = nil           -- 脚本托管的图像源
+local fake_last_file = nil     -- 导出的 TGA 路径（UTF-8，给图像源用）
+local fake_hot_x, fake_hot_y = 0, 0
+local fake_w, fake_h = 32, 32
+local fake_sx, fake_sy = nil, nil  -- 平滑中的光标位置（源坐标）
+local fake_last_ms = nil
+local fake_bounce_t = -1       -- >=0 表示点击弹跳进行中
+local fake_btn_last = false
+local fake_shown = false       -- 场景项当前可见性（避免重复 set_visible）
+local fake_cap_off = {}        -- [源名] = 被关掉的 capture_cursor 原值
+local cur_ox, cur_oy = 0, 0    -- 光标映射用的监视器原点（缓存）
+local cur_fdx, cur_fdy = 0, 0
+local cur_target_name = nil    -- 当前场景的目标显示器源名
+local fake_pos_v = nil         -- 复用 vec2（位置）
+local fake_scale_v = nil       -- 复用 vec2（缩放）
+local fake_scene_name = nil    -- 虚拟光标项所在的场景名（用于跨场景隐藏）
+local fake_origin_retry_ms = nil -- 目标源解析自愈重试计时
+-- 前置声明（finish_zoom 在定义之前就会用到；实现见下方“虚拟光标”区）
+local fake_cursor_capture_restore_all
+local fake_cursor_set_shown
 -- apply() 每帧写入的可视区域（源坐标），线框据此换算成屏幕位置
 local out_ix, out_iy, out_vw, out_vh = 0, 0, 0, 0
+local out_clamped = false       -- 本帧视图是否被压在屏幕边缘（相机无法再跟随）
 
 local on_tick  -- 前置声明，后面再赋值
 
@@ -450,6 +515,15 @@ local function get_item_crop(item)
 		return nil
 	end
 	return c
+end
+
+-- 场景项位置（与 get_item_scale 同样的“出参/返回值”双风格兼容）
+local function get_item_pos(item)
+	local o = read_struct(obs.obs_sceneitem_get_pos, item, obs.vec2)
+	if o ~= nil and tonumber(o.x) ~= nil and tonumber(o.y) ~= nil then
+		return { x = tonumber(o.x), y = tonumber(o.y) }
+	end
+	return nil
 end
 
 -- 已有的裁剪滤镜会改变画面起点，这里算出偏移量
@@ -672,6 +746,12 @@ local function finish_zoom()
 		held_scene = nil
 	end
 
+	-- 虚拟光标（仅放大期间）：恢复真光标捕获、隐藏虚拟光标
+	if fake_cursor ==1 then
+		fake_cursor_capture_restore_all()
+		fake_cursor_set_shown(false)
+	end
+
 	eff_name    = nil
 	orig_scale  = nil
 	orig_crop   = nil
@@ -679,8 +759,8 @@ local function finish_zoom()
 	state       = STATE_NONE
 	ind_wanted  = false
 	wire_wanted = false
-	-- 悬浮窗口若还在，交给 on_tick 下一拍销毁后再停表
-	if ind_hwnd == nil and wire_hwnd == nil then
+	-- 悬浮窗口若还在、或全程虚拟光标常驻 → 交给 on_tick 处理后再停表
+	if ind_hwnd == nil and wire_hwnd == nil and fake_cursor ~=2 then
 		stop_timer()
 	end
 end
@@ -699,6 +779,7 @@ local function apply()
 
 	local ix = math.floor(center.x - vis_w / 2 + 0.5)
 	local iy = math.floor(center.y - vis_h / 2 + 0.5)
+	local ux, uy = ix, iy
 
 	-- 不超出原始可见区域（这样不会露出被裁掉的内容）
 	local max_ix = vis_x0 + vis_w0 - vis_w
@@ -707,6 +788,9 @@ local function apply()
 	if max_iy < vis_y0 then max_iy = vis_y0 end
 	ix = clamp(vis_x0, max_ix, ix)
 	iy = clamp(vis_y0, max_iy, iy)
+
+	-- 视图是否被压在屏幕边缘（相机想跟但被边界挡住）
+	out_clamped = (ix ~= ux) or (iy ~= uy)
 
 	-- 记录本帧可视区域（供放大范围线框换算屏幕位置）
 	out_ix, out_iy, out_vw, out_vh = ix, iy, vis_w, vis_h
@@ -1287,14 +1371,560 @@ local function update_wire()
 	end
 end
 
+-- ============================================================
+-- 虚拟光标：真光标不进录制（capture_cursor 关闭），由脚本生成的虚拟光标替代
+--
+-- 位置规则：
+--   1. 目标 = 真光标经“场景项变换 pos + (src−crop)×scale”映射到画布的位置，
+--      放大期间用 follow_smooth 平滑收敛过去（最终停在真实位置）
+--   2. 放大期间目标钳制在“可视区域中心 ± 死区半径”的圆内
+--      （与放大线框画的死区圆环是同一个圆）；非放大时不钳制
+--   3. 形态/显隐实时取自 GetCursorInfo（指针、手形等任意形态自动跟随）
+--   4. 点击（左/右键按下沿）触发 260ms 的 Q 弹跳动（复用 ease 曲线）
+-- ============================================================
+
+-- 关闭 / 恢复某源的“捕获鼠标”（记录原值，恢复时写回）
+local function fake_cursor_capture_set(src, off)
+	if src == nil then
+		return
+	end
+	local name = obs.obs_source_get_name(src)
+	if name == nil then
+		return
+	end
+	if off then
+		if fake_cap_off[name] ~= nil then
+			return                      -- 已记录过（保留最早的原值）
+		end
+		local s = obs.obs_source_get_settings(src)
+		if s == nil then
+			return
+		end
+		local orig = obs.obs_data_get_bool(s, "capture_cursor")
+		obs.obs_data_release(s)
+		fake_cap_off[name] = orig
+		local d = obs.obs_data_create()
+		obs.obs_data_set_bool(d, "capture_cursor", false)
+		obs.obs_source_update(src, d)
+		obs.obs_data_release(d)
+	end
+end
+
+-- 恢复所有被本脚本关掉的 capture_cursor
+fake_cursor_capture_restore_all = function()
+	for name, orig in pairs(fake_cap_off) do
+		local s = obs.obs_get_source_by_name(name)
+		if s ~= nil then
+			local d = obs.obs_data_create()
+			obs.obs_data_set_bool(d, "capture_cursor", orig)
+			obs.obs_source_update(s, d)
+			obs.obs_data_release(d)
+			obs.obs_source_release(s)
+		end
+	end
+	fake_cap_off = {}
+end
+
+-- 解析并缓存光标映射所需的监视器原点与目标源名
+-- （脚本设置变化、场景切换时刷新；放大开始时直接赋值）
+local function refresh_cursor_origin(capture_off)
+	local scene_src = obs.obs_frontend_get_current_scene()
+	if scene_src == nil then
+		return
+	end
+	local scene = obs.obs_scene_from_source(scene_src)
+	local name = source_name
+	local item = nil
+	if scene ~= nil then
+		if name == nil or name == "" then
+			name = find_auto_source(scene)
+		end
+		if name ~= nil and name ~= "" then
+			item = obs.obs_scene_find_source(scene, name)
+		end
+	end
+	if item ~= nil then
+		local src = obs.obs_sceneitem_get_source(item)
+		cur_ox, cur_oy = get_monitor_origin(src)
+		cur_fdx, cur_fdy = get_filter_offset(src)
+		cur_target_name = name
+		if capture_off then
+			fake_cursor_capture_set(src, true)
+		end
+	end
+	obs.obs_source_release(scene_src)
+end
+
+-- ---------- 光标图标导出（GetIconInfo → 位图合成 → TGA） ----------
+
+-- 临时目录（宽字符路径，兼容非 ASCII 用户名）
+local fake_temp_w, fake_temp_len = nil, 0
+local function fake_temp_dir_w()
+	if fake_temp_w ~= nil then
+		return fake_temp_w
+	end
+	local buf = ffi.new("wchar_t[?]", 512)
+	local n = tonumber(k32.GetTempPathW(512, buf)) or 0
+	if n <=0 or n >=512 then
+		return nil
+	end
+	fake_temp_w = buf
+	fake_temp_len = n          -- 含结尾反斜杠
+	return fake_temp_w
+end
+
+-- 宽字符 → UTF-8（给 obs_data 的 file 设置用）
+local function from_utf16(w)
+	local bytes = {}
+	local i =0
+	while i <512 do
+		local c = tonumber(w[i])
+		if c == nil or c ==0 then break end
+		if c <0x80 then
+			bytes[#bytes +1] = string.char(c)
+		elseif c <0x800 then
+			bytes[#bytes +1] = string.char(0xC0 + math.floor(c /0x40),0x80 + c %0x40)
+		elseif c <0xD800 or c >=0xE000 then
+			bytes[#bytes +1] = string.char(0xE0 + math.floor(c /0x1000),
+				0x80 + math.floor(c /0x40) %0x40,0x80 + c %0x40)
+		else
+			local c2 = tonumber(w[i +1]) or 0
+			i = i +1
+			local cp =0x10000 + (c -0xD800) *0x400 + (c2 -0xDC00)
+			bytes[#bytes +1] = string.char(0xF0 + math.floor(cp /0x40000),
+				0x80 + math.floor(cp /0x1000) %0x40,
+				0x80 + math.floor(cp /0x40) %0x40,0x80 + cp %0x40)
+		end
+		i = i +1
+	end
+	return table.concat(bytes)
+end
+
+-- 双文件交替写入（文件名变化才能强制图像源重新加载）
+local function fake_cursor_file_w()
+	local dir = fake_temp_dir_w()
+	if dir == nil then return nil, nil end
+	local name = "ztm_cursor.tga"
+	local out = ffi.new("wchar_t[?]", fake_temp_len + #name +1)
+	for i =0, fake_temp_len -1 do
+		out[i] = dir[i]
+	end
+	for i =1, #name do
+		out[fake_temp_len + i -1] = name:byte(i)
+	end
+	out[fake_temp_len + #name] =0
+	return out, from_utf16(out)
+end
+
+local INVALID_HANDLE = ffi.cast("void *", -1)
+local function write_file_w(path_w, data)
+	local h = k32.CreateFileW(path_w,0x40000000,0, nil,2,0, nil)  -- GENERIC_WRITE, CREATE_ALWAYS
+	if h == nil or h == INVALID_HANDLE then
+		return false
+	end
+	local written = ffi.new("unsigned int[1]")
+	local ok = k32.WriteFile(h, data, #data, written, nil) ~=0
+	k32.CloseHandle(h)
+	return ok and tonumber(written[0]) == #data
+end
+
+-- 读位图为“顶部向下、32bpp”缓冲（GetDIBits 会做格式转换）
+local function fake_read_bits(hbm, rw, rh)
+	local hdc = user32.GetDC(nil)
+	if hdc == nil then return nil end
+	local info = ffi.new("unsigned char[64]")
+	local ih = ffi.cast("OBS_ZOOM_I_BMIH *", info)
+	ih.biSize = ffi.sizeof("OBS_ZOOM_I_BMIH")
+	ih.biWidth = rw
+	ih.biHeight = -rh              -- 负数 = 顶部向下
+	ih.biPlanes =1
+	ih.biBitCount =32
+	ih.biCompression =0
+	local buf = ffi.new("unsigned char[?]", rw * rh *4)
+	local r = gdi32.GetDIBits(hdc, hbm,0, rh, buf, info,0)
+	user32.ReleaseDC(nil, hdc)
+	if r ==0 then return nil end
+	return buf
+end
+
+-- 导出核心（不含位图释放，由外层统一释放）
+local function fake_cursor_export_inner(icon)
+	local w, h, mono =0,0,false
+	local color_bpp = nil
+	local bmp = ffi.new("OBS_ZOOM_I_BITMAP")
+	if icon.hbmColor ~= nil then
+		gdi32.GetObjectW(icon.hbmColor, ffi.sizeof("OBS_ZOOM_I_BITMAP"), bmp)
+		w, h = tonumber(bmp.bmWidth), tonumber(bmp.bmHeight)
+		color_bpp = tonumber(bmp.bmBitsPixel)
+	else
+		gdi32.GetObjectW(icon.hbmMask, ffi.sizeof("OBS_ZOOM_I_BITMAP"), bmp)
+		w = tonumber(bmp.bmWidth)
+		h = math.floor((tonumber(bmp.bmHeight) or 0) /2)
+		mono = true
+	end
+	if w == nil or h == nil or w <1 or h <1 or w >256 or h >256 then
+		return false
+	end
+
+	local color_buf, mask_buf
+	if not mono then
+		color_buf = fake_read_bits(icon.hbmColor, w, h)
+		mask_buf = fake_read_bits(icon.hbmMask, w, h)
+	else
+		mask_buf = fake_read_bits(icon.hbmMask, w, h *2)  -- 上半=XOR 色，下半=AND
+	end
+	if (not mono and color_buf == nil) or mask_buf == nil then
+		return false
+	end
+
+	-- 合成 BGRA（alpha：彩色光标用其 alpha 通道，再叠加 AND 掩码的透明）
+	local out = ffi.new("unsigned char[?]", w * h *4)
+	local use_color_alpha = (not mono) and color_bpp ~= nil and color_bpp >=32
+	for y =0, h -1 do
+		for x =0, w -1 do
+			local o = (y * w + x) *4
+			local b, g, r, a =0,0,0,255
+			if not mono then
+				if color_buf ~= nil then
+					b = color_buf[o]
+					g = color_buf[o +1]
+					r = color_buf[o +2]
+					if use_color_alpha then
+						a = color_buf[o +3]
+					end
+				end
+				-- AND 掩码转成黑白后：白 = 透明
+				if mask_buf ~= nil and mask_buf[o] >128 then
+					a =0
+				end
+			else
+				local xo = (y * w + x) *4                 -- 上半：XOR（定义黑白）
+				local ao = ((h + y) * w + x) *4           -- 下半：AND（定义透明）
+				if mask_buf[ao] >128 then
+					a =0
+				elseif mask_buf[xo] >128 then
+					r, g, b =255,255,255
+				end
+			end
+			out[o] = b
+			out[o +1] = g
+			out[o +2] = r
+			out[o +3] = a
+		end
+	end
+
+	-- 写 TGA（未压缩32位真彩、左上原点；固定单文件，之后不再重载）
+	local path_w, path_u8 = fake_cursor_file_w()
+	if path_w == nil then
+		return false
+	end
+	local hdr = string.char(
+		0,0,2,0,0,0,0,0,0,0,0,0,
+		bit.band(w,0xFF), bit.band(bit.rshift(w,8),0xFF),
+		bit.band(h,0xFF), bit.band(bit.rshift(h,8),0xFF),
+		32,0x28)
+	if not write_file_w(path_w, hdr .. ffi.string(out, w * h *4)) then
+		return false
+	end
+
+	fake_hot_x = tonumber(icon.xHotspot) or 0
+	fake_hot_y = tonumber(icon.yHotspot) or 0
+	fake_w, fake_h = w, h
+	fake_last_file = path_u8
+	return true
+end
+
+-- 导出当前光标图标 → TGA（双文件交替）
+local function fake_cursor_export(hcursor)
+	local icon = ffi.new("OBS_ZOOM_I_ICONINFO")
+	if user32.GetIconInfo(hcursor, icon) ==0 then
+		return false
+	end
+	local ok = fake_cursor_export_inner(icon)
+	if icon.hbmMask ~= nil then
+		gdi32.DeleteObject(icon.hbmMask)
+	end
+	if icon.hbmColor ~= nil then
+		gdi32.DeleteObject(icon.hbmColor)
+	end
+	return ok
+end
+
+-- ---------- 点击 Q 弹跳动（复用 ease 曲线） ----------
+local function bounce_scale(p)
+	if p <0.25 then
+		return 1 + (0.70 -1) * ease(p /0.25,4)                       -- 压扁
+	elseif p <0.6 then
+		return 0.70 + (1.18 -0.70) * ease((p -0.25) /0.35,3)         -- 回弹过冲
+	else
+		return 1.18 + (1.0 -1.18) * ease((p -0.6) /0.4,3)            -- 回落
+	end
+end
+
+local function bounce_hop(p)
+	return -0.22 * math.sin(math.pi * math.min(p /0.7,1))
+end
+
+-- 查找虚拟光标场景项（优先记录的场景，兜底当前场景）
+local function fake_cursor_find_item()
+	if fake_src == nil then
+		return nil
+	end
+	local s2 = nil
+	if obs.obs_frontend_get_scene_by_name ~= nil and fake_scene_name ~= nil then
+		s2 = obs.obs_frontend_get_scene_by_name(fake_scene_name)
+	end
+	local scene = nil
+	if s2 ~= nil then
+		scene = obs.obs_scene_from_source(s2)
+	end
+	local item = nil
+	if scene ~= nil then
+		item = obs.obs_scene_find_source(scene, fake_name)
+	end
+	if item == nil and s2 == nil then
+		s2 = obs.obs_frontend_get_current_scene()
+		if s2 ~= nil then
+			scene = obs.obs_scene_from_source(s2)
+			if scene ~= nil then
+				item = obs.obs_scene_find_source(scene, fake_name)
+			end
+		end
+	end
+	if s2 ~= nil then
+		obs.obs_source_release(s2)
+	end
+	return item
+end
+
+-- 设置虚拟光标项可见性（带防抖；未给 item 时自行查找）
+fake_cursor_set_shown = function(v, item)
+	if fake_shown == v then
+		return
+	end
+	fake_shown = v
+	if fake_src == nil then
+		return
+	end
+	if item == nil then
+		item = fake_cursor_find_item()
+	end
+	if item ~= nil then
+		obs.obs_sceneitem_set_visible(item, v)
+	end
+end
+
+-- 虚拟光标死区钳制：
+--   视图被压在屏幕边缘（相机无法再跟随）→ 直接用真实光标位置，否则光标
+--   会永远卡在圆边上出不来；否则钳制到“中心 ± 半径”的圆内（与相机死区一致）
+local function fake_cursor_clamp(sx, sy, ccx, ccy, r, view_clamped)
+	if view_clamped or r <= 0 then
+		return sx, sy
+	end
+	local dx, dy = sx - ccx, sy - ccy
+	local d = math.sqrt(dx * dx + dy * dy)
+	if d > r then
+		return ccx + dx / d * r, ccy + dy / d * r
+	end
+	return sx, sy
+end
+
+-- 每帧更新虚拟光标（on_tick 调用）
+local function update_fake_cursor()
+	if fake_cursor ==0 then
+		return
+	end
+
+	-- 自己的时间步（弹跳 / 平滑用）
+	local now = now_ms()
+	local dt = TICK_MS
+	if fake_last_ms ~= nil and now ~= nil then
+		dt = now - fake_last_ms
+		if dt <1 then dt =1 end
+		if dt >100 then dt =100 end
+	end
+	fake_last_ms = now
+
+	-- 1) 真光标状态：显隐 + 形态 + 屏幕位置
+	local ci = ffi.new("OBS_ZOOM_I_CURSORINFO")
+	ci.cbSize = ffi.sizeof("OBS_ZOOM_I_CURSORINFO")
+	local okc = user32.GetCursorInfo(ci) ~=0
+	if not okc or bit.band(ci.flags,0x1) ==0 then     -- CURSOR_SHOWING =1
+		fake_cursor_set_shown(false)
+		return
+	end
+	if ci.hCursor == nil then
+		fake_cursor_set_shown(false)
+		return
+	end
+
+	-- 2) 源不存在时：导出一次“默认箭头”光标并创建图像源。
+	--    固定形态、之后永不重载 —— 消除换图空帧与热点切换造成的抖动
+	if fake_src == nil then
+		local arrow = user32.LoadCursorW(nil, ffi.cast("const wchar_t *",32512))  -- IDC_ARROW
+		if arrow == nil or not fake_cursor_export(arrow) then
+			return                                   -- 导出失败，下帧重试
+		end
+		local s = obs.obs_data_create()
+		obs.obs_data_set_string(s, "file", fake_last_file)
+		fake_src = obs.obs_source_create("image_source", fake_name, s, nil)
+		obs.obs_data_release(s)
+		if fake_src == nil then
+			warn("虚拟光标：创建图像源失败")
+			return
+		end
+	end
+
+	-- 目标源尚未解析（如启动时场景未就绪）→ 每秒自愈重试一次
+	if cur_target_name == nil then
+		if fake_origin_retry_ms == nil or now == nil or now - fake_origin_retry_ms >1000 then
+			fake_origin_retry_ms = now
+			refresh_cursor_origin(true)
+		end
+	end
+
+	-- 3) 当前场景：目标显示器项（取变换）+ 虚拟光标项（摆放）
+	local scene_src = obs.obs_frontend_get_current_scene()
+	if scene_src == nil then
+		return
+	end
+	local scene = obs.obs_scene_from_source(scene_src)
+	local mitem = nil
+	if scene ~= nil and cur_target_name ~= nil then
+		mitem = obs.obs_scene_find_source(scene, cur_target_name)
+	end
+	local fitem = nil
+	if scene ~= nil then
+		fitem = obs.obs_scene_find_source(scene, fake_name)
+		if fitem == nil then
+			fitem = obs.obs_scene_add(scene, fake_src)
+			fake_scene_name = obs.obs_source_get_name(scene_src)
+		end
+	end
+	obs.obs_source_release(scene_src)
+
+	if mitem == nil or fitem == nil then
+		fake_cursor_set_shown(false)
+		return
+	end
+
+	local mp = get_item_pos(mitem)
+	local ms = get_item_scale(mitem)
+	local mc = get_item_crop(mitem)
+	if mp == nil or ms == nil or mc == nil then
+		fake_cursor_set_shown(false)
+		return
+	end
+
+	-- 4) 真光标屏幕坐标 → 源坐标
+	local sx = tonumber(ci.ptScreenPos.x) - cur_ox - cur_fdx
+	local sy = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
+
+	-- 多显示器：光标不在被捕获的显示器内 → 录制里本来就没有它
+	local msrc = obs.obs_sceneitem_get_source(mitem)
+	local bw = obs.obs_source_get_width(msrc)
+	local bh = obs.obs_source_get_height(msrc)
+	if bw >0 and bh >0 and (sx <0 or sy <0 or sx > bw or sy > bh) then
+		fake_cursor_set_shown(false)
+		return
+	end
+
+	-- 5) 死区钳制（仅放大中；圆心 = 当前可视区域中心，与线框圆环一致）。
+	--    视图被压在屏幕边缘（相机无法再跟随）时不钳制，改用真实光标位置，
+	--    否则光标会永远卡在圆边上出不来
+	if state ~= STATE_NONE and deadzone >0 then
+		local ccx = out_ix + out_vw /2
+		local ccy = out_iy + out_vh /2
+		sx, sy = fake_cursor_clamp(sx, sy, ccx, ccy, deadzone, out_clamped)
+	end
+
+	-- 6) 平滑收敛（放大中用 follow_smooth；平时直接到位）
+	if state ~= STATE_NONE and follow_smooth >0 then
+		if fake_sx == nil then
+			fake_sx, fake_sy = sx, sy
+		end
+		local a =1 - math.exp(-dt / follow_smooth)
+		fake_sx = fake_sx + (sx - fake_sx) * a
+		fake_sy = fake_sy + (sy - fake_sy) * a
+	else
+		fake_sx, fake_sy = sx, sy
+	end
+
+	-- 7) 点击检测（左/右键按下沿）→ 启动 Q 弹跳动
+	local btn = user32.GetAsyncKeyState(1) <0 or user32.GetAsyncKeyState(2) <0
+	if btn and not fake_btn_last then
+		fake_bounce_t =0
+	end
+	fake_btn_last = btn
+
+	local s, hop =1,0
+	if fake_bounce_t >=0 then
+		fake_bounce_t = fake_bounce_t + dt
+		local p = fake_bounce_t /260
+		if p >=1 then
+			fake_bounce_t = -1
+		else
+			s = bounce_scale(p)
+			hop = bounce_hop(p)
+		end
+	end
+
+	-- 8) 源坐标 → 画布坐标：canvas = pos + (src − crop) × scale
+	local cx = mp.x + (fake_sx - mc.left) * ms.x
+	local cy = mp.y + (fake_sy - mc.top) * ms.y
+
+	if fake_pos_v == nil then
+		fake_pos_v = obs.vec2()
+		fake_scale_v = obs.vec2()
+	end
+	-- 大小自定义（%）× 弹跳缩放；热点与跳动同步缩放
+	local sz = fake_cursor_size /100
+	local sc = s * sz
+	fake_pos_v.x = cx - fake_hot_x * sc
+	fake_pos_v.y = cy - fake_hot_y * sc + hop * fake_h * sz
+	fake_scale_v.x = sc
+	fake_scale_v.y = sc
+	obs.obs_sceneitem_set_pos(fitem, fake_pos_v)
+	obs.obs_sceneitem_set_scale(fitem, fake_scale_v)
+	fake_cursor_set_shown(true, fitem)
+end
+
+-- 彻底清理：恢复真光标、移除所有场景里的虚拟光标项、释放托管源
+local function fake_cursor_cleanup()
+	fake_cursor_capture_restore_all()
+	if fake_src ~= nil then
+		local scenes = obs.obs_frontend_get_scenes()
+		if scenes ~= nil then
+			for _, s in ipairs(scenes) do
+				local scene = obs.obs_scene_from_source(s)
+				if scene ~= nil then
+					local item = obs.obs_scene_find_source(scene, fake_name)
+					if item ~= nil then
+						obs.obs_sceneitem_remove(item)
+					end
+				end
+			end
+			obs.source_list_release(scenes)
+		end
+		obs.obs_source_release(fake_src)
+		fake_src = nil
+	end
+	fake_shown = false
+end
+
 on_tick = function()
 	-- 0) 悬浮 HUD：创建 / 重绘 / 销毁只在这里做，保证与窗口同一线程
 	sync_indicator()
 	sync_wire()
 
+	-- 虚拟光标（仅放大期间=放大中；全程=常驻）
+	if fake_cursor ~=0 and (fake_cursor ==2 or state ~= STATE_NONE) then
+		update_fake_cursor()
+	end
+
 	if state == STATE_NONE then
-		-- 放大已结束，只剩悬浮窗口待销毁；全部销毁完就停表
-		if ind_hwnd == nil and wire_hwnd == nil then
+		-- 放大已结束：悬浮窗口销毁完、且非全程虚拟光标时停表
+		if ind_hwnd == nil and wire_hwnd == nil and fake_cursor ~=2 then
 			stop_timer()
 		end
 		return
@@ -1501,6 +2131,15 @@ local function request_zoom_in()
 	wire_failed = false
 	wire_wanted = wire_enabled
 
+	-- 虚拟光标：缓存映射原点/目标源；仅放大期间模式顺手关掉真光标
+	if fake_cursor ==1 then
+		fake_cursor_capture_set(src, true)
+	end
+	cur_ox, cur_oy = mon_x, mon_y
+	cur_fdx, cur_fdy = filter_dx, filter_dy
+	cur_target_name = eff_name
+	fake_sx, fake_sy = nil, nil     -- 平滑状态复位，避免从上次位置滑过来
+
 	zc        = 1
 	anim_from = 1
 	anim_to   = math.max(1, zoom_level)
@@ -1551,6 +2190,10 @@ local function on_frontend_event(event)
 		if state ~= STATE_NONE then
 			log("场景已切换，自动还原画面")
 			finish_zoom()
+		elseif fake_cursor ==2 then
+			-- 虚拟光标全程模式：接管新场景（刷新原点并确保真光标关闭，
+			-- 虚拟光标项由每帧更新自动在新场景里创建）
+			refresh_cursor_origin(true)
 		end
 	elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED then
 		if state ~= STATE_NONE and only_recording then
@@ -1684,6 +2327,28 @@ function script_properties()
 			"游戏相机式死区：鼠标在相机中心的圆形范围内时相机完全不动；超出后相机只移动到鼠标正好落在圆边上为止。数值越大越稳定（越迟钝），0 = 恢复紧跟随。")
 	end
 
+	local fc = obs.obs_properties_add_list(props, "fake_cursor", "虚拟光标（真光标不进录制）",
+		obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT)
+	obs.obs_property_list_add_int(fc, "关闭", 0)
+	obs.obs_property_list_add_int(fc, "仅放大期间", 1)
+	obs.obs_property_list_add_int(fc, "全程", 2)
+	if obs.obs_property_set_long_description ~= nil then
+		obs.obs_property_set_long_description(fc,
+			"关闭显示器捕获的真光标，改用脚本生成的虚拟光标：固定使用默认箭头形态（一次导出、之后不再重载，无换图闪烁），位置实时跟随真实位置（放大时经平滑与死区收敛），点击时有 Q 弹跳动效果。“全程”模式需要常驻运行。")
+	end
+
+	local fcs = obs.obs_properties_add_int_slider(props, "fake_cursor_size",
+		"虚拟光标大小（%，相对原始光标）", 25, 400, 5)
+	-- 仅在虚拟光标开启时显示大小设置
+	obs.obs_property_set_visible(fcs, fake_cursor ~= 0)
+	obs.obs_property_set_modified_callback(fc, function(p, pr, st)
+		local q = obs.obs_properties_get(p, "fake_cursor_size")
+		if q ~= nil then
+			obs.obs_property_set_visible(q, obs.obs_data_get_int(st, "fake_cursor") ~= 0)
+		end
+		return true
+	end)
+
 	-- 其它选项
 	obs.obs_properties_add_bool(props, "only_recording", "仅在录制/串流时响应快捷键")
 
@@ -1749,6 +2414,8 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "ease_type", 2)
 	obs.obs_data_set_default_int(settings, "follow_smooth", 150)
 	obs.obs_data_set_default_int(settings, "deadzone", 100)
+	obs.obs_data_set_default_int(settings, "fake_cursor", 0)
+	obs.obs_data_set_default_int(settings, "fake_cursor_size", 100)
 	obs.obs_data_set_default_int(settings, "scale_filter_mode", 0)
 	obs.obs_data_set_default_int(settings, "origin_x", 0)
 	obs.obs_data_set_default_int(settings, "origin_y", 0)
@@ -1774,6 +2441,8 @@ function script_update(settings)
 		finish_zoom()
 	end
 
+	local old_fake_cursor = fake_cursor
+	local old_source_name = source_name
 	source_name       = obs.obs_data_get_string(settings, "source")
 	zoom_level        = obs.obs_data_get_double(settings, "zoom_level")
 	trigger_mode      = obs.obs_data_get_int(settings, "trigger_mode")
@@ -1783,6 +2452,16 @@ function script_update(settings)
 	deadzone          = obs.obs_data_get_int(settings, "deadzone")
 	if deadzone == nil or deadzone < 0 then
 		deadzone = 0
+	end
+	fake_cursor       = obs.obs_data_get_int(settings, "fake_cursor")
+	if fake_cursor ~= 0 and fake_cursor ~= 1 and fake_cursor ~= 2 then
+		fake_cursor = 0
+	end
+	fake_cursor_size  = obs.obs_data_get_int(settings, "fake_cursor_size")
+	if fake_cursor_size == nil or fake_cursor_size < 25 then
+		fake_cursor_size = 100
+	elseif fake_cursor_size > 400 then
+		fake_cursor_size = 400
 	end
 	only_recording    = obs.obs_data_get_bool(settings, "only_recording")
 	advanced_mode     = obs.obs_data_get_bool(settings, "advanced_mode")
@@ -1809,6 +2488,19 @@ function script_update(settings)
 	elseif indicator_font > 48 then
 		indicator_font = 48
 	end
+
+	-- 虚拟光标模式切换
+	if old_fake_cursor ~= fake_cursor then
+		if fake_cursor ==2 then
+			refresh_cursor_origin(true)   -- 刷新原点 + 关闭当前目标的真光标
+			start_timer()                 -- 全程模式：常驻
+		else
+			fake_cursor_capture_restore_all()
+			fake_cursor_set_shown(false)
+		end
+	elseif fake_cursor ==2 and old_source_name ~= source_name then
+		refresh_cursor_origin(true)
+	end
 end
 
 function script_load(settings)
@@ -1833,6 +2525,7 @@ end
 
 function script_unload()
 	finish_zoom()
+	fake_cursor_cleanup()
 	destroy_indicator_force()
 	destroy_wire_force()
 	if timer_on then
