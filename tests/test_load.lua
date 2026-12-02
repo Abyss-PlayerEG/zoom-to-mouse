@@ -86,7 +86,7 @@ assert(defaults["indicator"] == false, "indicator 默认值应为 false")
 assert(defaults["deadzone"] == 100, "deadzone 默认值应为 100")
 assert(defaults["fake_cursor"] == 0, "fake_cursor 默认值应为 0")
 assert(defaults["fake_cursor_size"] == 100, "fake_cursor_size 默认值应为 100")
-assert(defaults["fake_cursor_smooth"] == true, "fake_cursor_smooth 默认值应为 true（main 手感）")
+assert(defaults["fake_cursor_smooth"] == true, "fake_cursor_smooth 默认值应为 true（柔和手感默认开）")
 assert(defaults["wire_circle"] == true, "wire_circle 默认值应为 true")
 print("[3] script_defaults OK（indicator/wire/deadzone/fake_cursor 齐全）")
 

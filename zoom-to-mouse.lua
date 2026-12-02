@@ -289,8 +289,8 @@ deadzone     = 100           -- 相机死区半径（物理像素，0=关闭）
 -- 虚拟光标：0=关闭 1=仅放大期间 2=全程（真光标不进录制，由脚本虚拟光标替代）
 fake_cursor  = 0
 fake_cursor_size = 100          -- 虚拟光标大小（%，相对原始光标）
-fake_cursor_smooth = true       -- 虚拟光标平滑跟随（main 手感：死区钳制 + 缓动 + 点击跳动）
-                                -- 关闭 = dev 手感：光标每帧精确钉在真实位置
+fake_cursor_smooth = true       -- 虚拟光标平滑跟随（柔和手感：死区钳制 + 缓动 + 点击跳动）
+                                -- 关闭 = 精确跟随：光标每帧钉在真实位置（零延迟）
 
 -- ------------------------------------------------------------
 -- 运行状态
@@ -1877,8 +1877,8 @@ local function update_fake_cursor()
 	local sy0 = tonumber(ci.ptScreenPos.y) - cur_oy - cur_fdy
 	local sx, sy = sx0, sy0
 
-	-- 4.5) 手感层（“平滑跟随”开关，开 = main 手感）：死区钳制 → 平滑收敛。
-	--    关闭时不做任何处理：光标每帧精确钉在真实位置（dev 手感）
+	-- 4.5) 手感层（“光标平滑跟随”开关，开 = 柔和手感）：死区钳制 → 平滑收敛。
+	--    关闭时不做任何处理：光标每帧精确钉在真实位置（零延迟）
 	if fake_cursor_smooth then
 		if state ~= STATE_NONE and deadzone >0 and out_vw >0 then
 			sx, sy = fake_cursor_clamp(sx, sy,
@@ -2463,16 +2463,16 @@ function script_properties()
 	obs.obs_property_list_add_int(fc, "全程", 2)
 	if obs.obs_property_set_long_description ~= nil then
 		obs.obs_property_set_long_description(fc,
-			"关闭显示器捕获的真光标，改用脚本生成的默认箭头。箭头尖端对准真实热点；「平滑跟随」开启时放大中光标平滑收敛并受死区约束（main 手感），关闭时每帧精确钉在真实位置。点击时箭头围绕热点缩放。“全程”模式需要常驻运行。")
+			"关闭显示器捕获的真光标，改用脚本生成的默认箭头。箭头尖端对准真实热点；「光标平滑跟随」开启时光标平滑收敛（柔和手感），关闭时每帧精确钉在真实位置。点击时箭头围绕热点缩放。“全程”模式需要常驻运行。")
 	end
 
 	local fcs = obs.obs_properties_add_int_slider(props, "fake_cursor_size",
 		"虚拟光标大小（%，相对原始光标）", 25, 400, 5)
 	local fcsm = obs.obs_properties_add_bool(props, "fake_cursor_smooth",
-		"平滑跟随（main 手感：死区钳制 + 缓动 + 点击跳动）")
+		"光标平滑跟随（柔和收敛 + 点击跳动）")
 	if obs.obs_property_set_long_description ~= nil then
 		obs.obs_property_set_long_description(fcsm,
-			"开：放大时光标平滑收敛、受死区圆约束，点击有跳动效果（柔和手感）；关：光标每帧精确钉在真实鼠标位置（零延迟）。只影响虚拟光标，不影响画面相机。")
+			"开（默认）：放大时光标平滑收敛、受相机死区圆约束，点击时有跳动效果；关：光标每帧精确停在真实鼠标位置（零延迟），点击只缩放不跳。只影响虚拟光标，不影响画面相机。")
 	end
 	-- 仅在虚拟光标开启时显示大小/手感设置
 	obs.obs_property_set_visible(fcs, fake_cursor ~= 0)
