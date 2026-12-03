@@ -1896,7 +1896,10 @@ local function update_fake_cursor()
 	-- 4.5) 手感层（“光标平滑跟随”开关，开 = 柔和手感）：死区钳制 → 平滑收敛。
 	--    关闭时不做任何处理：光标每帧精确钉在真实位置（零延迟）
 	if fake_cursor_smooth then
-		if state ~= STATE_NONE and deadzone >0 and out_vw >0 then
+		-- 死区钳制只在稳态放大（STATE_ON）生效：动画期间可视区域中心会随
+		-- 缩放扫动（恢复时从鼠标附近扫向屏幕中心），拿它当圆心会把光标目标
+		-- 拽向屏幕中心、动画结束再弹回 → issue #5 的抽搐现象；动画期间只平滑
+		if state == STATE_ON and deadzone >0 and out_vw >0 then
 			sx, sy = fake_cursor_clamp(sx, sy,
 				out_ix + out_vw /2, out_iy + out_vh /2, deadzone, out_clamped)
 		end
@@ -2489,7 +2492,7 @@ function script_properties()
 		"光标平滑跟随（柔和收敛 + 点击跳动）")
 	if obs.obs_property_set_long_description ~= nil then
 		obs.obs_property_set_long_description(fcsm,
-			"开（默认）：放大时光标平滑收敛、受相机死区圆约束，点击时有跳动效果；关：光标每帧精确停在真实鼠标位置（零延迟），点击只缩放不跳。只影响虚拟光标，不影响画面相机。")
+			"开（默认）：放大时光标平滑收敛，点击时有跳动效果，稳态放大时受相机死区圆约束；关：光标每帧精确停在真实鼠标位置（零延迟），点击只缩放不跳。只影响虚拟光标，不影响画面相机。")
 	end
 	-- 仅在虚拟光标开启时显示大小/手感设置
 	obs.obs_property_set_visible(fcs, fake_cursor ~= 0)
